@@ -100,9 +100,11 @@ import { getBackupStats } from '../src/utils/backupStorage';
 import {
   DEFAULT_SCRIPT_URL,
   DriveRevisionConflictError,
+  getCurrentDriveScriptUrl,
   getDriveEndpoint,
   getDriveFileId,
   getDriveRevision,
+  getDriveScriptUrl,
   getDriveSyncValidated,
   getGoogleAppsScriptTemplate,
   getLastDriveSyncDate,
@@ -113,9 +115,12 @@ import {
   mergeTranspetroBackupData,
   pushBackupToGoogleDrive,
   readGoogleDriveBackup,
+  resetDriveScriptUrl,
   restoreBackupFromGoogleDrive,
+  saveDriveScriptUrl,
   SCRIPT_URL,
   setDriveRevision,
+  STORAGE_KEY,
   STORAGE_KEY_DRIVE_FILE_ID,
 } from '../src/utils/driveSync';
 import { saveBackupToDriveApi } from '../src/services/googleDriveApi';
@@ -739,11 +744,33 @@ test('Teste 7 — Regressão Geral (Nome do Arquivo, Estatísticas e Rollback Pr
 
 test('Teste 8 — ETAPA 8 Completa (9 Cenários Apps Script + Proxy Express Seguro)', async () => {
   resetAllTestState();
+  assert.equal(STORAGE_KEY, 'PETROBRAS_DRIVE_SCRIPT_URL');
   assert.equal(
     SCRIPT_URL,
-    'https://script.google.com/macros/s/AKfycby_152Iu-WYfPjxdnkVRuiIx8I3rYp45TJYLLU1uHO5qvRzZX0hWWrmc6KX9Gws9kfG/exec'
+    'https://script.google.com/macros/s/AKfycbwwj7FUqYvvMLy0QpaSNp2WO_Vk4wPrfm8rOblGKS-VsL6IssjkKF2Ftux1TUzZXCV4/exec'
   );
+  assert.equal(getDriveScriptUrl(), DEFAULT_SCRIPT_URL);
+  assert.equal(getCurrentDriveScriptUrl(), DEFAULT_SCRIPT_URL);
   assert.equal(getDriveEndpoint(), DEFAULT_SCRIPT_URL);
+
+  // Validação e persistência de URL personalizada (saveDriveScriptUrl / resetDriveScriptUrl)
+  assert.throws(() => saveDriveScriptUrl('nao-e-url'), /URL inválida/);
+  assert.throws(
+    () => saveDriveScriptUrl('https://evil.com/macros/s/abc/exec'),
+    /Informe uma URL válida do Apps Script/
+  );
+  assert.throws(
+    () => saveDriveScriptUrl('https://script.google.com/macros/s/abc/dev'),
+    /Informe uma URL válida do Apps Script/
+  );
+  const customScriptUrl = 'https://script.google.com/macros/s/AKfycbCustom123/exec';
+  saveDriveScriptUrl(`${customScriptUrl}/`);
+  assert.equal(mockLocalStorage.getItem(STORAGE_KEY), customScriptUrl);
+  assert.equal(getCurrentDriveScriptUrl(), customScriptUrl);
+  resetDriveScriptUrl();
+  assert.equal(mockLocalStorage.getItem(STORAGE_KEY), null);
+  assert.equal(getCurrentDriveScriptUrl(), DEFAULT_SCRIPT_URL);
+
   seedFullAppData();
 
   // Simulador fiel do Google Apps Script Web App remoto (pasta BACKUP_PETROBRAS / arquivo único)

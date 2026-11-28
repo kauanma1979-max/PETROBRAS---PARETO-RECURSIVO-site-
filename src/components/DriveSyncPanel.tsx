@@ -31,12 +31,14 @@ import {
   DEFAULT_SCRIPT_URL,
   DriveRevisionConflictError,
   checkDriveProxyStatus,
-  getDriveEndpoint,
-  setDriveEndpoint,
+  getCurrentDriveScriptUrl,
   getDriveFileId,
   setDriveFileId,
   getDriveRevision,
   getLastDriveOperation,
+  saveDriveScriptUrl,
+  resetDriveScriptUrl,
+  validarUrl,
   getDriveAutoSync,
   setDriveAutoSync,
   getDriveAutoPush,
@@ -105,7 +107,13 @@ interface ConflictState {
 export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess }) => {
   // Apps Script Web App Sync state (primary)
   const [showAppsScriptSection, setShowAppsScriptSection] = useState<boolean>(true);
-  const [endpoint, setEndpoint] = useState<string>(getDriveEndpoint());
+  const [endpoint, setEndpoint] = useState<string>(() => {
+    try {
+      return getCurrentDriveScriptUrl();
+    } catch {
+      return DEFAULT_SCRIPT_URL;
+    }
+  });
   const [autoSync, setAutoSync] = useState<boolean>(getDriveAutoSync());
   const [autoPush, setAutoPush] = useState<boolean>(getDriveAutoPush());
   const [isValidated, setIsValidated] = useState<boolean>(getDriveSyncValidated());
@@ -183,7 +191,11 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
   }, [driveSearchQuery]);
 
   useEffect(() => {
-    setEndpoint(getDriveEndpoint());
+    try {
+      setEndpoint(getCurrentDriveScriptUrl());
+    } catch {
+      setEndpoint(DEFAULT_SCRIPT_URL);
+    }
     setAutoSync(getDriveAutoSync());
     setAutoPush(getDriveAutoPush());
     syncLocalMetaStates();
@@ -211,19 +223,52 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
   const handleEndpointChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
     setEndpoint(val);
-    setDriveEndpoint(val);
-    setDriveFileId(null);
-    setFileIdState(null);
     setUrlFixedNotice(false);
     setConflictState(null);
-    if (isValidated) {
-      setIsValidated(false);
+
+    if (!val.trim()) {
+      resetDriveScriptUrl();
+      setDriveFileId(null);
+      setFileIdState(null);
+      return;
+    }
+
+    try {
+      const valid = validarUrl(val);
+      saveDriveScriptUrl(valid);
+      setDriveFileId(null);
+      setFileIdState(null);
+      if (isValidated) {
+        setIsValidated(false);
+      }
+    } catch {
+      // Aguarda digitação completa ou clique em Salvar URL / Corrigir /exec
+    }
+  };
+
+  const handleSaveCustomUrl = () => {
+    try {
+      saveDriveScriptUrl(endpoint);
+      const saved = getCurrentDriveScriptUrl();
+      setEndpoint(saved);
+      setDriveFileId(null);
+      setFileIdState(null);
+      setUrlFixedNotice(false);
+      setConflictState(null);
+      setStatusText('URL personalizada do Apps Script salva com sucesso.');
+      setStatusType('success');
+    } catch (err: any) {
+      setStatusText(err?.message || 'Informe uma URL válida do Apps Script.');
+      setStatusType('error');
     }
   };
 
   const handleRestoreDefaultUrl = () => {
-    setEndpoint(DEFAULT_SCRIPT_URL);
-    setDriveEndpoint(DEFAULT_SCRIPT_URL);
+    resetDriveScriptUrl();
+    const official = getCurrentDriveScriptUrl();
+    setEndpoint(official);
+    setDriveFileId(null);
+    setFileIdState(null);
     setUrlFixedNotice(false);
     setConflictState(null);
     setStatusText('URL oficial do Apps Script restaurada.');
@@ -232,11 +277,16 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
 
   const handleFixUrl = () => {
     const fixed = normalizeAppsScriptUrl(endpoint);
-    setEndpoint(fixed);
-    setDriveEndpoint(fixed);
-    setUrlFixedNotice(true);
-    setStatusText('URL corrigida para o formato final /exec.');
-    setStatusType('idle');
+    try {
+      saveDriveScriptUrl(fixed);
+      setEndpoint(getCurrentDriveScriptUrl());
+      setUrlFixedNotice(true);
+      setStatusText('URL corrigida para o formato final /exec.');
+      setStatusType('idle');
+    } catch (err: any) {
+      setStatusText(err?.message || 'Informe uma URL válida do Apps Script.');
+      setStatusType('error');
+    }
   };
 
   const trimmedUrl = endpoint.trim();
@@ -259,27 +309,33 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
   };
 
   const resolveValidTargetUrl = (): string | null => {
-    let targetUrl = (endpoint || DEFAULT_SCRIPT_URL).trim();
-    if (!targetUrl) {
-      setStatusText('Cole a URL do Google Apps Script antes de sincronizar.');
-      setStatusType('error');
-      return null;
+    const raw = endpoint.trim();
+    if (!raw) {
+      resetDriveScriptUrl();
+      const official = getCurrentDriveScriptUrl();
+      setEndpoint(official);
+      return official;
     }
 
-    const normalized = normalizeAppsScriptUrl(targetUrl);
-    if (normalized !== targetUrl) {
-      targetUrl = normalized;
-      setEndpoint(normalized);
-      setDriveEndpoint(normalized);
-      setUrlFixedNotice(true);
+    try {
+      const validated = validarUrl(raw);
+      saveDriveScriptUrl(validated);
+      setEndpoint(validated);
+      return validated;
+    } catch {
+      const normalized = normalizeAppsScriptUrl(raw);
+      try {
+        const validatedNormalized = validarUrl(normalized);
+        saveDriveScriptUrl(validatedNormalized);
+        setEndpoint(validatedNormalized);
+        setUrlFixedNotice(true);
+        return validatedNormalized;
+      } catch (err: any) {
+        setStatusText(err?.message || 'Informe uma URL válida do Apps Script.');
+        setStatusType('error');
+        return null;
+      }
     }
-
-    if (!targetUrl.startsWith('https://script.google.com/')) {
-      setStatusText('A URL deve iniciar com https://script.google.com/...');
-      setStatusType('error');
-      return null;
-    }
-    return targetUrl;
   };
 
   const executarInicializacaoDrive = async () => {
@@ -828,19 +884,28 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
 
             {/* Apps Script URL Config */}
             <div className="space-y-1.5 pt-2 border-t border-slate-100">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <label htmlFor="drive-endpoint-input" className="text-xs font-bold text-slate-700">
                   URL do Web App (Google Apps Script /exec)
                 </label>
-                <div className="flex items-center gap-2">
-                  {endpoint !== DEFAULT_SCRIPT_URL && (
-                    <button
-                      type="button"
-                      onClick={handleRestoreDefaultUrl}
-                      className="text-[11px] font-semibold text-[#006837] hover:underline cursor-pointer"
-                    >
-                      Restaurar URL padrão
-                    </button>
+                <div className="flex items-center gap-3">
+                  {endpoint.trim() && endpoint.trim() !== DEFAULT_SCRIPT_URL && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleSaveCustomUrl}
+                        className="text-[11px] font-semibold text-[#008542] hover:underline cursor-pointer"
+                      >
+                        Salvar URL
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRestoreDefaultUrl}
+                        className="text-[11px] font-semibold text-slate-600 hover:underline cursor-pointer"
+                      >
+                        Restaurar URL padrão
+                      </button>
+                    </>
                   )}
                   {isValidated ? (
                     <span className="text-[11px] text-[#006837] font-semibold inline-flex items-center gap-1">

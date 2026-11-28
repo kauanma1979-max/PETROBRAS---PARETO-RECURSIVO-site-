@@ -80,7 +80,7 @@ export const STORAGE_KEYS = {
   STUDY_RESUME_STATE: FOCUS_STORAGE_KEYS.RESUME_STATE,
   CALENDAR_SELECTED_DATE: FOCUS_STORAGE_KEYS.SELECTED_DATE,
   ACTIVE_TAB: 'transpetro_active_tab_v1',
-  DRIVE_ENDPOINT: 'google_drive_sync_endpoint_v1',
+  DRIVE_ENDPOINT: 'PETROBRAS_DRIVE_SCRIPT_URL',
   DRIVE_AUTO_SYNC: 'google_drive_auto_sync_v1',
   DRIVE_AUTO_PUSH: 'google_drive_auto_push_v1',
 } as const;
@@ -413,7 +413,11 @@ export const MODULE_BY_ID = new Map<string, BackupModuleDefinition>(
 );
 
 export function isKnownAppKeyPrefix(key: string): boolean {
-  return key.startsWith('transpetro_') || key.startsWith('google_drive_');
+  return (
+    key.startsWith('transpetro_') ||
+    key.startsWith('google_drive_') ||
+    key === 'PETROBRAS_DRIVE_SCRIPT_URL'
+  );
 }
 
 export function readModuleFromStorage(mod: BackupModuleDefinition): BackupModuleReadResult {

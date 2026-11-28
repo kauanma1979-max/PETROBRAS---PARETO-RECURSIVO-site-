@@ -9,7 +9,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const DEFAULT_SCRIPT_URL =
-  'https://script.google.com/macros/s/AKfycby_152Iu-WYfPjxdnkVRuiIx8I3rYp45TJYLLU1uHO5qvRzZX0hWWrmc6KX9Gws9kfG/exec';
+  'https://script.google.com/macros/s/AKfycbwwj7FUqYvvMLy0QpaSNp2WO_Vk4wPrfm8rOblGKS-VsL6IssjkKF2Ftux1TUzZXCV4/exec';
 
 const ALLOWED_APPS_SCRIPT_HOSTS = new Set([
   'script.google.com',
@@ -43,12 +43,12 @@ function validateAppsScriptEndpoint(rawUrl: unknown): string {
 
   if (
     parsed.hostname.toLowerCase() === 'script.google.com' &&
-    (!parsed.pathname.startsWith('/macros/s/') || !parsed.pathname.endsWith('/exec'))
+    !/^\/macros\/s\/[^/]+\/exec\/?$/.test(parsed.pathname)
   ) {
-    throw new Error('O endpoint do Google Apps Script deve seguir o formato /macros/s/.../exec.');
+    throw new Error('Informe uma URL válida do Apps Script.');
   }
 
-  return parsed.toString();
+  return candidate.replace(/\/+$/, '');
 }
 
 function isHtmlLikeResponse(text: string): boolean {

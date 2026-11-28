@@ -37,11 +37,14 @@ import {
   type StudyResumeState,
 } from './studyFocusStorage';
 
-export const SCRIPT_URL =
-  'https://script.google.com/macros/s/AKfycby_152Iu-WYfPjxdnkVRuiIx8I3rYp45TJYLLU1uHO5qvRzZX0hWWrmc6KX9Gws9kfG/exec';
-export const DEFAULT_SCRIPT_URL = SCRIPT_URL;
+export const STORAGE_KEY = 'PETROBRAS_DRIVE_SCRIPT_URL';
 
-export const STORAGE_KEY_DRIVE_ENDPOINT = 'google_drive_sync_endpoint_v1';
+// URL oficial da implantação do seu Google Apps Script
+export const DEFAULT_SCRIPT_URL =
+  'https://script.google.com/macros/s/AKfycbwwj7FUqYvvMLy0QpaSNp2WO_Vk4wPrfm8rOblGKS-VsL6IssjkKF2Ftux1TUzZXCV4/exec';
+export const SCRIPT_URL = DEFAULT_SCRIPT_URL;
+
+export const STORAGE_KEY_DRIVE_ENDPOINT = STORAGE_KEY;
 export const STORAGE_KEY_DRIVE_AUTO_SYNC = 'google_drive_auto_sync_v1';
 export const STORAGE_KEY_DRIVE_AUTO_PUSH = 'google_drive_auto_push_v1';
 export const STORAGE_KEY_DRIVE_VALIDATED = 'google_drive_sync_validated_v1';
@@ -125,6 +128,50 @@ export function consumeLastRemoteEnvelopeMeta() {
   return current;
 }
 
+export function validarUrl(url: string): string {
+  const valor = url.trim();
+
+  let parsed: URL;
+
+  try {
+    parsed = new URL(valor);
+  } catch {
+    throw new Error('URL inválida.');
+  }
+
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname !== 'script.google.com' ||
+    !/^\/macros\/s\/[^/]+\/exec\/?$/.test(parsed.pathname)
+  ) {
+    throw new Error('Informe uma URL válida do Apps Script.');
+  }
+
+  return valor.replace(/\/+$/, '');
+}
+
+// Recupera a URL salva ou utiliza a URL padrão.
+export function getDriveScriptUrl(): string {
+  const savedUrl = localStorage.getItem(STORAGE_KEY);
+
+  return savedUrl ? validarUrl(savedUrl) : DEFAULT_SCRIPT_URL;
+}
+
+// Salva uma URL personalizada no navegador.
+export function saveDriveScriptUrl(url: string): void {
+  localStorage.setItem(STORAGE_KEY, validarUrl(url));
+}
+
+// Restaura a URL original configurada no código.
+export function resetDriveScriptUrl(): void {
+  localStorage.removeItem(STORAGE_KEY);
+}
+
+// Consulta a URL atualmente utilizada.
+export function getCurrentDriveScriptUrl(): string {
+  return getDriveScriptUrl();
+}
+
 export function normalizeAppsScriptUrl(url: string): string {
   if (!url) return '';
   let cleaned = url.trim();
@@ -145,11 +192,7 @@ export function normalizeAppsScriptUrl(url: string): string {
 
 export function getDriveEndpoint(): string {
   try {
-    const stored = localStorage.getItem(STORAGE_KEY_DRIVE_ENDPOINT);
-    if (stored && stored.trim()) {
-      return stored.trim();
-    }
-    return DEFAULT_SCRIPT_URL;
+    return getDriveScriptUrl();
   } catch {
     return DEFAULT_SCRIPT_URL;
   }
@@ -159,9 +202,9 @@ export function setDriveEndpoint(url: string): void {
   try {
     const trimmed = url.trim();
     if (!trimmed) {
-      localStorage.removeItem(STORAGE_KEY_DRIVE_ENDPOINT);
+      resetDriveScriptUrl();
     } else {
-      localStorage.setItem(STORAGE_KEY_DRIVE_ENDPOINT, trimmed);
+      saveDriveScriptUrl(trimmed);
     }
   } catch (err) {
     console.error('Error saving drive endpoint', err);
