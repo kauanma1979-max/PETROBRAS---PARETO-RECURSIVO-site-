@@ -6,6 +6,7 @@
 
 import {
   BACKUP_APP_NAME,
+  BACKUP_MODULES_REGISTRY,
   BACKUP_SCHEMA_VERSION,
   EXCLUDED_STORAGE_KEYS,
   STORAGE_KEYS,
@@ -343,6 +344,19 @@ export function migrateBackupToCurrent(rawInput: unknown): MigrationOutcome {
         localStorageMap[k] = v;
       }
     });
+
+    if (isPlainObject(rawData.modules)) {
+      for (const mod of BACKUP_MODULES_REGISTRY) {
+        if (
+          mod.id in rawData.modules &&
+          !(mod.primaryKey in localStorageMap) &&
+          rawData.modules[mod.id] !== undefined &&
+          rawData.modules[mod.id] !== null
+        ) {
+          localStorageMap[mod.primaryKey] = rawData.modules[mod.id];
+        }
+      }
+    }
 
     if (isPlainObject(rawData.settings)) {
       Object.entries(rawData.settings).forEach(([k, v]) => {

@@ -60,9 +60,12 @@ export const TabMaterialEstudo: React.FC<TabMaterialEstudoProps> = ({ onOpenCalc
     return {};
   });
 
+  const customDataRef = React.useRef(customDataBySecao);
+  customDataRef.current = customDataBySecao;
+
   useEffect(() => {
-    localStorage.setItem('transpetro_material_estudo_custom_v1', JSON.stringify(customDataBySecao));
     try {
+      localStorage.setItem('transpetro_material_estudo_custom_v1', JSON.stringify(customDataBySecao));
       window.dispatchEvent(
         new CustomEvent('transpetro_storage_changed', {
           detail: { key: 'transpetro_material_estudo_custom_v1' },
@@ -78,8 +81,11 @@ export const TabMaterialEstudo: React.FC<TabMaterialEstudoProps> = ({ onOpenCalc
       try {
         const saved = localStorage.getItem('transpetro_material_estudo_custom_v1');
         if (saved) {
-          setCustomDataBySecao(JSON.parse(saved));
+          const parsed = JSON.parse(saved);
+          customDataRef.current = parsed;
+          setCustomDataBySecao(parsed);
         } else {
+          customDataRef.current = {};
           setCustomDataBySecao({});
         }
         const savedMod = localStorage.getItem('transpetro_material_selected_modulo');
@@ -99,10 +105,17 @@ export const TabMaterialEstudo: React.FC<TabMaterialEstudoProps> = ({ onOpenCalc
     secaoId: string,
     updated: { mindMaps?: MindMapItem[]; notes?: string }
   ) => {
-    setCustomDataBySecao((prev) => ({
-      ...prev,
+    const next = {
+      ...customDataRef.current,
       [secaoId]: updated,
-    }));
+    };
+    customDataRef.current = next;
+    try {
+      localStorage.setItem('transpetro_material_estudo_custom_v1', JSON.stringify(next));
+    } catch {
+      // ignore quota errors here; useEffect/restore handles safely
+    }
+    setCustomDataBySecao(next);
   };
 
   const moduloSelecionado =

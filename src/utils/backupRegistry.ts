@@ -80,9 +80,6 @@ export const STORAGE_KEYS = {
   STUDY_RESUME_STATE: FOCUS_STORAGE_KEYS.RESUME_STATE,
   CALENDAR_SELECTED_DATE: FOCUS_STORAGE_KEYS.SELECTED_DATE,
   ACTIVE_TAB: 'transpetro_active_tab_v1',
-  DRIVE_ENDPOINT: 'PETROBRAS_DRIVE_SCRIPT_URL',
-  DRIVE_AUTO_SYNC: 'google_drive_auto_sync_v1',
-  DRIVE_AUTO_PUSH: 'google_drive_auto_push_v1',
 } as const;
 
 const isPlainObject = (val: unknown): val is Record<string, any> =>
@@ -334,42 +331,6 @@ export const BACKUP_MODULES_REGISTRY: BackupModuleDefinition[] = [
     isRawString: true,
   },
   {
-    id: 'config_drive_endpoint',
-    moduleName: 'Configuração Drive (URL Apps Script)',
-    category: 'settings',
-    storageSource: 'localStorage',
-    primaryKey: STORAGE_KEYS.DRIVE_ENDPOINT,
-    version: BACKUP_SCHEMA_VERSION,
-    defaultValue: () => null,
-    countRecords: (val) => (typeof val === 'string' && val.trim() ? 1 : 0),
-    validateValue: () => [],
-    isRawString: true,
-  },
-  {
-    id: 'config_drive_auto_sync',
-    moduleName: 'Configuração Drive (Auto-Sync)',
-    category: 'settings',
-    storageSource: 'localStorage',
-    primaryKey: STORAGE_KEYS.DRIVE_AUTO_SYNC,
-    version: BACKUP_SCHEMA_VERSION,
-    defaultValue: () => null,
-    countRecords: (val) => (typeof val === 'string' && val.trim() ? 1 : 0),
-    validateValue: () => [],
-    isRawString: true,
-  },
-  {
-    id: 'config_drive_auto_push',
-    moduleName: 'Configuração Drive (Auto-Push)',
-    category: 'settings',
-    storageSource: 'localStorage',
-    primaryKey: STORAGE_KEYS.DRIVE_AUTO_PUSH,
-    version: BACKUP_SCHEMA_VERSION,
-    defaultValue: () => null,
-    countRecords: (val) => (typeof val === 'string' && val.trim() ? 1 : 0),
-    validateValue: () => [],
-    isRawString: true,
-  },
-  {
     id: 'legado_completed_days',
     moduleName: 'Legado (Dias Concluídos v2)',
     category: 'legacy',
@@ -413,11 +374,7 @@ export const MODULE_BY_ID = new Map<string, BackupModuleDefinition>(
 );
 
 export function isKnownAppKeyPrefix(key: string): boolean {
-  return (
-    key.startsWith('transpetro_') ||
-    key.startsWith('google_drive_') ||
-    key === 'PETROBRAS_DRIVE_SCRIPT_URL'
-  );
+  return key.startsWith('transpetro_');
 }
 
 export function readModuleFromStorage(mod: BackupModuleDefinition): BackupModuleReadResult {

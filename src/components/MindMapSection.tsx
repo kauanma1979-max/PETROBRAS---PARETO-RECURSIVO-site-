@@ -143,9 +143,23 @@ export const MindMapSection: React.FC<MindMapSectionProps> = ({
         onSaveData(secaoId, { ...customData, notes: notesRef.current });
       }
     };
+    const handleDataRestored = () => {
+      setIsEditingNotes(false);
+      isEditingNotesRef.current = false;
+      try {
+        const saved = localStorage.getItem('transpetro_material_estudo_custom_v1');
+        const parsed = saved ? JSON.parse(saved) : {};
+        const restoredNote = parsed?.[secaoId]?.notes || '';
+        setNotes(restoredNote);
+      } catch {
+        setNotes(customData.notes || '');
+      }
+    };
     window.addEventListener('transpetro_prepare_backup_flush', handleFlushBeforeBackup);
+    window.addEventListener('transpetro_data_restored', handleDataRestored);
     return () => {
       window.removeEventListener('transpetro_prepare_backup_flush', handleFlushBeforeBackup);
+      window.removeEventListener('transpetro_data_restored', handleDataRestored);
     };
   }, [secaoId, customData, onSaveData]);
 

@@ -16,25 +16,6 @@ import { ConfirmDialog } from './components/ui/ConfirmDialog';
 import { StudyResumePrompt } from './components/StudyResumePrompt';
 import { SYLLABUS_COUNTS } from './data/verticalSyllabusData';
 import {
-  consumeLastRemoteEnvelopeMeta,
-  getDriveEndpoint,
-  getDriveAutoSync,
-  getDriveAutoPush,
-  getDriveSyncValidated,
-  fetchGoogleDriveDataViaJsonp,
-  pushBackupToGoogleDrive,
-  mergeTranspetroBackupData,
-  savePreSyncSafetyBackup,
-  setDriveRevision,
-  setDriveSyncValidated,
-  setLastDriveSyncDate
-} from './utils/driveSync';
-import {
-  generateBackupPayload,
-  inspectBackupObject,
-  restoreFromRawData,
-} from './utils/backupStorage';
-import {
   FOCUS_STORAGE_KEYS,
   formatMinutesAsHoursMinutes,
   getDistinctFocusDaysCount,
@@ -106,7 +87,7 @@ export default function App() {
   const [isCalculatorOpen, setIsCalculatorOpen] = useState<boolean>(false);
   const [calculatorFormula, setCalculatorFormula] = useState<string | undefined>(undefined);
   const [isBackupModalOpen, setIsBackupModalOpen] = useState<boolean>(false);
-  const [backupModalTab, setBackupModalTab] = useState<'drive' | 'file' | 'code'>('drive');
+  const [backupModalTab, setBackupModalTab] = useState<'file' | 'code'>('file');
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState<boolean>(false);
 
   const handleSelectCalendarDate = (dateKey: string) => {
@@ -134,13 +115,8 @@ export default function App() {
     setIsCalculatorOpen(true);
   };
 
-  const handleOpenBackupModal = (tab: 'drive' | 'file' | 'code' = 'file') => {
+  const handleOpenBackupModal = (tab: 'file' | 'code' = 'file') => {
     setBackupModalTab(tab);
-    setIsBackupModalOpen(true);
-  };
-
-  const handleOpenDriveSync = () => {
-    setBackupModalTab('drive');
     setIsBackupModalOpen(true);
   };
 
@@ -168,93 +144,6 @@ export default function App() {
       window.removeEventListener('transpetro_data_restored', handleDataRestored);
       window.removeEventListener('transpetro_focus_updated', refreshResume);
     };
-  }, []);
-
-  useEffect(() => {
-    let pushTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleAutoPush = () => {
-      const isAutoPush = getDriveAutoPush();
-      const isValidated = getDriveSyncValidated();
-      const endpoint = getDriveEndpoint();
-      if (!isAutoPush || !isValidated || !endpoint || !endpoint.startsWith('https://script.google.com/')) {
-        return;
-      }
-      if (pushTimer) clearTimeout(pushTimer);
-      pushTimer = setTimeout(() => {
-        pushBackupToGoogleDrive(endpoint).catch((err) => {
-          console.warn('Auto-push notice:', err?.message);
-        });
-      }, 4500);
-    };
-
-    window.addEventListener('transpetro_storage_changed', scheduleAutoPush);
-    return () => {
-      if (pushTimer) clearTimeout(pushTimer);
-      window.removeEventListener('transpetro_storage_changed', scheduleAutoPush);
-    };
-  }, []);
-
-  useEffect(() => {
-    const handleDriveJsonLoaded = async (e: any) => {
-      try {
-        const incomingData = e?.detail;
-        if (!incomingData || typeof incomingData !== 'object') return;
-
-        const inspection = await inspectBackupObject(incomingData);
-        if (!inspection.canRestore || !inspection.migratedPayload) {
-          console.error('Google Drive backup failed validation:', inspection.errors);
-          return;
-        }
-
-        const remoteMeta = consumeLastRemoteEnvelopeMeta();
-        savePreSyncSafetyBackup();
-        const currentLocal = generateBackupPayload();
-        const merged = mergeTranspetroBackupData(currentLocal, inspection.migratedPayload);
-        const restoreRes = restoreFromRawData(merged);
-
-        if (!restoreRes.success) {
-          console.error('Failed to restore Google Drive data:', restoreRes.message);
-          return;
-        }
-
-        if (remoteMeta && remoteMeta.revision !== null) {
-          setDriveRevision(remoteMeta.revision);
-        }
-        setDriveSyncValidated(true);
-        setLastDriveSyncDate(new Date().toLocaleString('pt-BR'));
-        handleDataRestored();
-      } catch (err) {
-        console.error('Error integrating Google Drive data:', err);
-      }
-    };
-
-    (window as any).sincronizarGoogleDrive = () => {
-      const endpoint = getDriveEndpoint();
-      if (endpoint) {
-        return fetchGoogleDriveDataViaJsonp(endpoint);
-      }
-      return Promise.reject(new Error('Endpoint do Google Apps Script não configurado.'));
-    };
-
-    window.addEventListener('drive-json-loaded', handleDriveJsonLoaded);
-    return () => {
-      window.removeEventListener('drive-json-loaded', handleDriveJsonLoaded);
-    };
-  }, []);
-
-  useEffect(() => {
-    const isAutoSync = getDriveAutoSync();
-    const isValidated = getDriveSyncValidated();
-    const endpoint = getDriveEndpoint();
-
-    if (isAutoSync && isValidated && endpoint && endpoint.startsWith('https://script.google.com/')) {
-      const timer = setTimeout(() => {
-        fetchGoogleDriveDataViaJsonp(endpoint).catch((err) => {
-          console.warn('Auto-sync notice:', err?.message);
-        });
-      }, 1200);
-      return () => clearTimeout(timer);
-    }
   }, []);
 
   const confirmResetProgress = () => {
@@ -313,7 +202,6 @@ Gerado em: ${new Date().toLocaleString('pt-BR')}
           onResetProgress={() => setIsResetConfirmOpen(true)}
           onExportReport={handleExportReport}
           onOpenBackupModal={() => handleOpenBackupModal('file')}
-          onOpenDriveSync={handleOpenDriveSync}
         />
 
         {/* Sticky Primary Tab Navigation */}

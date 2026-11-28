@@ -6,13 +6,11 @@ import {
   Download,
   RotateCcw,
   Database,
-  Cloud,
   Flame,
 } from 'lucide-react';
 import { ProgressBar } from './ui/ProgressBar';
 import { PetrobrasLogo } from './PetrobrasLogo';
 import { PWAInstallButton } from './PWAInstallButton';
-import { subscribeGoogleAuth } from '../services/googleDriveAuth';
 import {
   DAILY_GOAL_MINUTES,
   formatMinutesAsHoursMinutes,
@@ -30,7 +28,6 @@ interface HeaderProps {
   onResetProgress: () => void;
   onExportReport: () => void;
   onOpenBackupModal: () => void;
-  onOpenDriveSync?: () => void;
 }
 
 interface HeaderFocusSnapshot {
@@ -58,13 +55,11 @@ export const Header: React.FC<HeaderProps> = ({
   onResetProgress,
   onExportReport,
   onOpenBackupModal,
-  onOpenDriveSync,
 }) => {
   const headerRef = useRef<HTMLElement>(null);
   const [focusSnapshot, setFocusSnapshot] = useState<HeaderFocusSnapshot>(() =>
     readHeaderFocusSnapshot()
   );
-  const [driveConnectedEmail, setDriveConnectedEmail] = useState<string | null>(null);
 
   useGSAP(
     () => {
@@ -100,13 +95,9 @@ export const Header: React.FC<HeaderProps> = ({
     const syncCounters = () => {
       setFocusSnapshot(readHeaderFocusSnapshot());
     };
-    const unsubAuth = subscribeGoogleAuth(({ user, hasToken }) => {
-      setDriveConnectedEmail(hasToken && user ? user.email || user.displayName || 'Conectado' : null);
-    });
     window.addEventListener('transpetro_focus_updated', syncCounters);
     window.addEventListener('transpetro_data_restored', syncCounters);
     return () => {
-      unsubAuth();
       window.removeEventListener('transpetro_focus_updated', syncCounters);
       window.removeEventListener('transpetro_data_restored', syncCounters);
     };
@@ -245,24 +236,6 @@ export const Header: React.FC<HeaderProps> = ({
 
             <div className="flex items-center gap-1.5 sm:border-l sm:border-white/10 sm:pl-3">
               <PWAInstallButton />
-              <button
-                id="btn-open-drive-sync"
-                type="button"
-                onClick={onOpenDriveSync || onOpenBackupModal}
-                aria-label="Sincronizar dados com o Google Drive"
-                title={
-                  driveConnectedEmail
-                    ? `Google Drive conectado (${driveConnectedEmail})`
-                    : 'Sincronizar dados com o Google Drive (Nuvem)'
-                }
-                className="btn-tactile h-9 px-3 rounded-lg bg-[#05160E] hover:bg-[#113825] text-slate-100 border border-[#1F5A3D] transition-[color,background-color,border-color,transform] duration-150 ease-[var(--ease-out)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Cloud
-                  className={`w-3.5 h-3.5 ${driveConnectedEmail ? 'text-[#22C55E]' : 'text-[#FDB913]'}`}
-                  aria-hidden="true"
-                />
-                <span className="hidden sm:inline">Drive</span>
-              </button>
 
               <button
                 id="btn-open-backup-modal"

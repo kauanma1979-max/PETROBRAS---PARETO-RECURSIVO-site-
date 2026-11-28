@@ -97,34 +97,6 @@ import {
   restorePreRestoreRollbackSnapshot,
 } from '../src/utils/backupRestoreService';
 import { getBackupStats } from '../src/utils/backupStorage';
-import {
-  DEFAULT_SCRIPT_URL,
-  DriveRevisionConflictError,
-  getCurrentDriveScriptUrl,
-  getDriveEndpoint,
-  getDriveFileId,
-  getDriveRevision,
-  getDriveScriptUrl,
-  getDriveSyncValidated,
-  getGoogleAppsScriptTemplate,
-  getLastDriveSyncDate,
-  GOOGLE_DRIVE_ACCOUNT_EMAIL,
-  GOOGLE_DRIVE_BACKUP_FOLDER,
-  GOOGLE_DRIVE_FILE_NAME,
-  initGoogleDriveBackup,
-  mergeTranspetroBackupData,
-  pushBackupToGoogleDrive,
-  readGoogleDriveBackup,
-  resetDriveScriptUrl,
-  restoreBackupFromGoogleDrive,
-  saveDriveScriptUrl,
-  SCRIPT_URL,
-  setDriveRevision,
-  STORAGE_KEY,
-  STORAGE_KEY_DRIVE_FILE_ID,
-} from '../src/utils/driveSync';
-import { saveBackupToDriveApi } from '../src/services/googleDriveApi';
-import { createApp } from '../server';
 
 function resetAllTestState() {
   mockLocalStorage.failOnKey = null;
@@ -296,12 +268,6 @@ function seedFullAppData() {
   mockLocalStorage.setItem(STORAGE_KEYS.VERTICAL_FILTER_STATUS, 'pendente');
   mockLocalStorage.setItem(STORAGE_KEYS.MATERIAL_SELECTED_MODULO, 'modulo_1');
   mockLocalStorage.setItem(STORAGE_KEYS.ACTIVE_TAB, 'erros');
-  mockLocalStorage.setItem(
-    STORAGE_KEYS.DRIVE_ENDPOINT,
-    'https://script.google.com/macros/s/AKfycbTestScript/exec'
-  );
-  mockLocalStorage.setItem(STORAGE_KEYS.DRIVE_AUTO_SYNC, 'true');
-  mockLocalStorage.setItem(STORAGE_KEYS.DRIVE_AUTO_PUSH, 'true');
   mockLocalStorage.setItem(STORAGE_KEYS.COMPLETED_DAYS, JSON.stringify(['day-1', 'day-2']));
   mockLocalStorage.setItem(STORAGE_KEYS.COMPLETED_BLOCKS, JSON.stringify(['blk-1']));
   mockLocalStorage.setItem(
@@ -310,7 +276,7 @@ function seedFullAppData() {
   );
 }
 
-test('Teste 1 — Cobertura Completa de Todos os 24 Módulos e Exclusão de Chaves Sensíveis/Recursivas', async () => {
+test('Teste 1 — Cobertura Completa de Todos os 21 Módulos e Exclusão de Chaves Sensíveis/Recursivas', async () => {
   resetAllTestState();
   seedFullAppData();
 
@@ -322,7 +288,6 @@ test('Teste 1 — Cobertura Completa de Todos os 24 Módulos e Exclusão de Chav
     'transpetro_google_drive_oauth_token_v1',
     JSON.stringify({ accessToken: 'SECRET_TOKEN_SHOULD_NEVER_EXPORT' })
   );
-  mockLocalStorage.setItem(STORAGE_KEY_DRIVE_FILE_ID, 'drive_file_123');
 
   const stages: string[] = [];
   const bundle = await generateValidatedBackupAsync((s) => stages.push(s));
@@ -342,7 +307,7 @@ test('Teste 1 — Cobertura Completa de Todos os 24 Módulos e Exclusão de Chav
   assert.equal(bundle.report.failedModules.length, 0);
   assert.match(bundle.report.sha256, /^[a-f0-9]{64}$/);
 
-  // Verificar todas as 24 chaves registradas presentes
+  // Verificar todas as chaves registradas presentes
   for (const mod of BACKUP_MODULES_REGISTRY) {
     assert.ok(
       mod.primaryKey in bundle.payload.data.localStorage,
@@ -568,149 +533,11 @@ test('Teste 5 — Simulação de Falhas (JSON Corrompido, Tampering SHA-256, Quo
   await assert.rejects(() => generateValidatedBackupAsync(), /corrompido/i);
 });
 
-test('Teste 6 — Google Drive Sync & Apps Script (Rejeição HTML 200, FileId sem Duplicatas, Aborta Missing ID e Merge)', async () => {
-  resetAllTestState();
-  seedFullAppData();
-
-  const endpoint = 'https://script.google.com/macros/s/AKfycbRealTest/exec';
-
-  // 6a. Rejeitar falso-positivo quando Apps Script devolve página HTML 200
-  (globalThis as any).fetch = async () => ({
-    ok: true,
-    status: 200,
-    text: async () => '<!DOCTYPE html><html><body>Google Sign In</body></html>',
-  });
-
-  await assert.rejects(
-    () => pushBackupToGoogleDrive(endpoint),
-    /não-JSON|Código\.gs atualizado/i
-  );
-
-  // 6b. Upload bem-sucedido salva fileId e reutiliza no próximo push
-  const postedBodies: any[] = [];
-  (globalThis as any).fetch = async (_url: string, init?: RequestInit) => {
-    postedBodies.push(JSON.parse(String(init?.body || '{}')));
-    return {
-      ok: true,
-      status: 200,
-      text: async () =>
-        JSON.stringify({
-          success: true,
-          fileId: 'drive-id-999',
-          fileName: BACKUP_FILE_NAME,
-          folder: GOOGLE_DRIVE_BACKUP_FOLDER,
-          message: 'Atualizado!',
-        }),
-    };
-  };
-
-  const firstPush = await pushBackupToGoogleDrive(endpoint);
-  assert.equal(firstPush.success, true);
-  assert.equal(getDriveFileId(), 'drive-id-999');
-  assert.equal(postedBodies[0].targetFileId, null);
-  assert.equal(postedBodies[0].allowCreateIfMissing, true);
-  assert.equal(postedBodies[0].expectedFileName, 'Petrobras_Enfase_Operacao_Jr.json');
-  assert.equal(postedBodies[0].expectedFolder, 'BACKUP_PETROBRAS');
-
-  const secondPush = await pushBackupToGoogleDrive(endpoint);
-  assert.equal(secondPush.success, true);
-  assert.equal(postedBodies[1].targetFileId, 'drive-id-999');
-  assert.equal(postedBodies[1].allowCreateIfMissing, false);
-
-  // 6c. Drive API REST: abortar se existingFileId não existe (404) sem criar duplicata via POST
-  mockSessionStorage.setItem(
-    'transpetro_google_drive_oauth_token_v1',
-    JSON.stringify({ token: 'fake-oauth-token-for-test', expiresAt: Date.now() + 3600_000 })
-  );
-  let postCreateCalled = false;
-  (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
-    if (init?.method === 'POST') postCreateCalled = true;
-    if (url.includes('/missing-id-404')) {
-      return {
-        ok: false,
-        status: 404,
-        json: async () => ({ error: { message: 'File not found' } }),
-      };
-    }
-    return { ok: true, status: 200, json: async () => ({ id: 'should-not-happen' }) };
-  };
-
-  await assert.rejects(
-    () => saveBackupToDriveApi('missing-id-404', { allowCreateIfMissing: false }),
-    /evitar duplicatas|não foi encontrado/i
-  );
-  assert.equal(postCreateCalled, false);
-
-  // 6d. Drive API REST: atualizar em-loco com PATCH mantendo ID original
-  let patchCalled = false;
-  (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
-    const method = (init?.method || 'GET').toUpperCase();
-    if (method === 'GET') {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ id: 'drive-id-999', name: GOOGLE_DRIVE_FILE_NAME, trashed: false }),
-      };
-    }
-    if (method === 'PATCH' && url.includes('uploadType=multipart')) {
-      patchCalled = true;
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ id: 'drive-id-999', name: GOOGLE_DRIVE_FILE_NAME }),
-      };
-    }
-    throw new Error(`Unexpected fetch ${method} ${url}`);
-  };
-
-  const patched = await saveBackupToDriveApi('drive-id-999');
-  assert.equal(patchCalled, true);
-  assert.equal(patched.id, 'drive-id-999');
-
-  // 6e. Merge bidirecional preserva registros de ambos os lados sem sobrescrever edital
-  const localPayload = generateCompleteBackupSync().payload;
-  const remotePayload = {
-    version: '2.3',
-    data: {
-      errorNotebook: [
-        {
-          id: 'err-remote-202',
-          data: '26/11/2026',
-          disciplina: 'Eletricidade',
-          subtopico: 'Motores de Indução',
-          enunciadoResumido: 'Escorregamento.',
-          motivoErro: 'Fórmula.',
-          regraCorreta: 's = (ns - n) / ns.',
-          revisado: false,
-        },
-      ],
-      verticalSyllabusProgress: {
-        'TP-01': { teoria: true, questoes: true, revisao: true, questoesFeitas: 60, questoesAcertos: 50 },
-      },
-    },
-  };
-  const merged = mergeTranspetroBackupData(localPayload, remotePayload);
-  assert.equal(merged.data.errorNotebook.length, 3);
-  assert.equal(merged.data.verticalSyllabusProgress['TP-01'].questoesFeitas, 60);
-  assert.equal(merged.data.verticalSyllabusProgress['TP-01'].revisao, true);
-
-  // 6f. Template do Apps Script contém conta, pasta BACKUP_PETROBRAS, arquivo, proteção FILE_NOT_FOUND e REVISION_CONFLICT
-  const scriptTpl = getGoogleAppsScriptTemplate();
-  assert.ok(scriptTpl.includes(GOOGLE_DRIVE_ACCOUNT_EMAIL));
-  assert.ok(scriptTpl.includes(GOOGLE_DRIVE_BACKUP_FOLDER));
-  assert.ok(scriptTpl.includes('Petrobras_Enfase_Operacao_Jr.json'));
-  assert.ok(scriptTpl.includes('FILE_NOT_FOUND'));
-  assert.ok(scriptTpl.includes('REVISION_CONFLICT'));
-  assert.ok(scriptTpl.includes('SYNC_SECRET'));
-});
-
-test('Teste 7 — Regressão Geral (Nome do Arquivo, Estatísticas e Rollback Pré-Restauração Manual)', async () => {
+test('Teste 6 — Regressão Geral (Nome do Arquivo, Estatísticas e Rollback Pré-Restauração Manual)', async () => {
   resetAllTestState();
   seedFullAppData();
 
   assert.equal(BACKUP_FILE_NAME, 'PLATAFORMA TRANSPETRO.json');
-  assert.equal(GOOGLE_DRIVE_FILE_NAME, 'Petrobras_Enfase_Operacao_Jr.json');
-  assert.equal(GOOGLE_DRIVE_BACKUP_FOLDER, 'BACKUP_PETROBRAS');
   const stats = getBackupStats();
   assert.equal(stats.errorNotebookCount, 2);
   assert.equal(stats.verticalTopicsCount, 2);
@@ -742,294 +569,67 @@ test('Teste 7 — Regressão Geral (Nome do Arquivo, Estatísticas e Rollback Pr
   assert.equal(getBackupStats().verticalTopicsCount, 2);
 });
 
-test('Teste 8 — ETAPA 8 Completa (9 Cenários Apps Script + Proxy Express Seguro)', async () => {
+test('Teste 7 — Auditoria Integral (Espelhamento 1:1 dos 21 Módulos, Limpeza de Chaves Obsoletas e Normalização de Timer)', async () => {
   resetAllTestState();
-  assert.equal(STORAGE_KEY, 'PETROBRAS_DRIVE_SCRIPT_URL');
-  assert.equal(
-    SCRIPT_URL,
-    'https://script.google.com/macros/s/AKfycbwwj7FUqYvvMLy0QpaSNp2WO_Vk4wPrfm8rOblGKS-VsL6IssjkKF2Ftux1TUzZXCV4/exec'
-  );
-  assert.equal(getDriveScriptUrl(), DEFAULT_SCRIPT_URL);
-  assert.equal(getCurrentDriveScriptUrl(), DEFAULT_SCRIPT_URL);
-  assert.equal(getDriveEndpoint(), DEFAULT_SCRIPT_URL);
-
-  // Validação e persistência de URL personalizada (saveDriveScriptUrl / resetDriveScriptUrl)
-  assert.throws(() => saveDriveScriptUrl('nao-e-url'), /URL inválida/);
-  assert.throws(
-    () => saveDriveScriptUrl('https://evil.com/macros/s/abc/exec'),
-    /Informe uma URL válida do Apps Script/
-  );
-  assert.throws(
-    () => saveDriveScriptUrl('https://script.google.com/macros/s/abc/dev'),
-    /Informe uma URL válida do Apps Script/
-  );
-  const customScriptUrl = 'https://script.google.com/macros/s/AKfycbCustom123/exec';
-  saveDriveScriptUrl(`${customScriptUrl}/`);
-  assert.equal(mockLocalStorage.getItem(STORAGE_KEY), customScriptUrl);
-  assert.equal(getCurrentDriveScriptUrl(), customScriptUrl);
-  resetDriveScriptUrl();
-  assert.equal(mockLocalStorage.getItem(STORAGE_KEY), null);
-  assert.equal(getCurrentDriveScriptUrl(), DEFAULT_SCRIPT_URL);
-
   seedFullAppData();
 
-  // Simulador fiel do Google Apps Script Web App remoto (pasta BACKUP_PETROBRAS / arquivo único)
-  const remoteState: {
-    fileId: string;
-    fileName: string;
-    folder: string;
-    revision: number;
-    exists: boolean;
-    content: any;
-  } = {
-    fileId: 'drive-petrobras-001',
-    fileName: 'Petrobras_Enfase_Operacao_Jr.json',
-    folder: 'BACKUP_PETROBRAS',
-    revision: 0,
-    exists: false,
-    content: {},
-  };
+  // Simular cronômetro ativo rodando no momento do backup + chave extra do app
+  const activeRunning = JSON.parse(mockLocalStorage.getItem(STORAGE_KEYS.POMODORO_ACTIVE_STATE)!);
+  activeRunning.isRunning = true;
+  activeRunning.isPaused = false;
+  activeRunning.phaseStartedAtMs = 1795800000000;
+  mockLocalStorage.setItem(STORAGE_KEYS.POMODORO_ACTIVE_STATE, JSON.stringify(activeRunning));
+  mockLocalStorage.setItem('transpetro_custom_user_pref_v1', JSON.stringify({ compact: true }));
 
-  (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
-    const method = (init?.method || 'GET').toUpperCase();
-    if (method === 'GET') {
-      const parsed = new URL(url);
-      const action = parsed.searchParams.get('action') || 'read';
-      if (action === 'init') {
-        const created = !remoteState.exists;
-        remoteState.exists = true;
-        return {
-          ok: true,
-          status: 200,
-          text: async () =>
-            JSON.stringify({
-              __driveEnvelope: true,
-              success: true,
-              initialized: true,
-              created,
-              fileId: remoteState.fileId,
-              fileName: remoteState.fileName,
-              folder: remoteState.folder,
-              revision: remoteState.revision,
-              updated: '2026-11-28T15:00:00.000Z',
-              payload: remoteState.content,
-            }),
-        };
-      }
-      if (!remoteState.exists) {
-        return {
-          ok: true,
-          status: 404,
-          text: async () =>
-            JSON.stringify({ success: false, code: 'FILE_NOT_FOUND', error: 'Não encontrado' }),
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            __driveEnvelope: true,
-            success: true,
-            fileId: remoteState.fileId,
-            fileName: remoteState.fileName,
-            folder: remoteState.folder,
-            revision: remoteState.revision,
-            updated: '2026-11-28T15:05:00.000Z',
-            payload: remoteState.content,
-          }),
-      };
-    }
+  const exported = await generateValidatedBackupAsync();
+  assert.equal(exported.report.totalModulesExported, BACKUP_MODULES_REGISTRY.length);
+  assert.equal(exported.report.complete, true);
 
-    if (method === 'POST') {
-      const body = JSON.parse(String(init?.body || '{}'));
-      const expectedRev =
-        typeof body.expectedRevision === 'number' ? body.expectedRevision : null;
-
-      if (remoteState.exists && expectedRev !== null && expectedRev !== remoteState.revision) {
-        return {
-          ok: false,
-          status: 409,
-          text: async () =>
-            JSON.stringify({
-              success: false,
-              code: 'REVISION_CONFLICT',
-              remoteRevision: remoteState.revision,
-              expectedRevision: expectedRev,
-              fileId: remoteState.fileId,
-              fileName: remoteState.fileName,
-              error: `Conflito de revisão: remoto=${remoteState.revision}, esperado=${expectedRev}`,
-            }),
-        };
-      }
-
-      remoteState.exists = true;
-      remoteState.content = body.payload;
-      remoteState.revision += 1;
-
-      return {
-        ok: true,
-        status: 200,
-        text: async () =>
-          JSON.stringify({
-            success: true,
-            fileId: remoteState.fileId,
-            fileName: remoteState.fileName,
-            folder: remoteState.folder,
-            revision: remoteState.revision,
-            operationId: body.operationId,
-            updated: '2026-11-28T15:10:00.000Z',
-          }),
-      };
-    }
-
-    throw new Error(`Unexpected method ${method}`);
-  };
-
-  // 1. Inicialização -> arquivo localizado/criado
-  const initRes = await initGoogleDriveBackup(SCRIPT_URL);
-  assert.equal(initRes.fileName, 'Petrobras_Enfase_Operacao_Jr.json');
-  assert.equal(initRes.folder, 'BACKUP_PETROBRAS');
-  assert.equal(initRes.revision, 0);
-  assert.equal(getDriveFileId(), 'drive-petrobras-001');
-
-  // 2. Primeiro salvamento -> Revisão 1
-  const save1 = await pushBackupToGoogleDrive(SCRIPT_URL);
-  assert.equal(save1.success, true);
-  assert.equal(save1.revision, 1);
-  assert.equal(getDriveRevision(), 1);
-  assert.ok(save1.operationId.startsWith('op-'));
-
-  // 3. Segundo salvamento -> Revisão 2
-  const save2 = await pushBackupToGoogleDrive(SCRIPT_URL);
-  assert.equal(save2.success, true);
-  assert.equal(save2.revision, 2);
-  assert.equal(getDriveRevision(), 2);
-
-  // 4 & 5. Consulta + Identificação -> JSON recuperado e nome correto do arquivo
-  const consulted = await readGoogleDriveBackup(SCRIPT_URL);
-  assert.equal(consulted.fileName, 'Petrobras_Enfase_Operacao_Jr.json');
-  assert.equal(consulted.folder, 'BACKUP_PETROBRAS');
-  assert.equal(consulted.revision, 2);
-  assert.equal(consulted.payload.data.errorNotebook.length, 2);
-
-  // 6 & 7. Restauração + Outro computador (localStorage zerado restaura progresso via restoreFromRawData)
+  // Sujar armazenamento atual com dados diferentes e chaves obsoletas que NÃO existem no backup
   mockLocalStorage.clear();
-  assert.equal(mockLocalStorage.length, 0);
-  assert.equal(getDriveRevision(), null);
+  mockLocalStorage.setItem(STORAGE_KEYS.VERTICAL_FILTER_MACRO, 'eletricidade');
+  mockLocalStorage.setItem(STORAGE_KEYS.ERROR_NOTEBOOK_SIMULATOR, JSON.stringify({ simInst: 10 }));
+  mockLocalStorage.setItem('transpetro_obsolete_key_from_other_session', 'stale-value');
 
-  const restoredOtherPc = await restoreBackupFromGoogleDrive(SCRIPT_URL);
-  assert.equal(restoredOtherPc.success, true);
-  assert.equal(restoredOtherPc.restoreResult.success, true);
-  assert.equal(restoredOtherPc.fileName, 'Petrobras_Enfase_Operacao_Jr.json');
-  assert.equal(restoredOtherPc.revision, 2);
-  assert.equal(getDriveRevision(), 2);
-  assert.equal(getBackupStats().errorNotebookCount, 2);
-  assert.equal(getBackupStats().verticalTopicsCount, 2);
+  const inspection = await inspectBackupFromJsonString(exported.jsonString);
+  assert.equal(inspection.canRestore, true);
+  assert.equal(inspection.checksumStatus, 'verified');
 
-  // 8. Conflito de revisão -> salvamento com revisão obsoleta (Rev 1) é bloqueado sem sobrescrever Rev 2
-  setDriveRevision(1);
-  await assert.rejects(
-    () => pushBackupToGoogleDrive(SCRIPT_URL),
-    (err: any) =>
-      err instanceof DriveRevisionConflictError &&
-      err.code === 'REVISION_CONFLICT' &&
-      err.remoteRevision === 2 &&
-      err.expectedRevision === 1
+  const restoreRes = await applyInspectedBackupRestore(inspection, {
+    preserveCurrentStateInStorage: true,
+  });
+  assert.equal(restoreRes.success, true);
+
+  // Chaves obsoletas não presentes no backup v2.3 devem ter sido removidas
+  assert.equal(mockLocalStorage.getItem('transpetro_obsolete_key_from_other_session'), null);
+
+  // Todas as chaves de módulos + chave extra devem estar idênticas
+  assert.equal(mockLocalStorage.getItem(STORAGE_KEYS.VERTICAL_FILTER_MACRO), 'instrumentacao');
+  assert.deepEqual(
+    JSON.parse(mockLocalStorage.getItem(STORAGE_KEYS.ERROR_NOTEBOOK_SIMULATOR)!),
+    { simInst: 82, simMec: 76, simQui: 88, simEle: 70, simGerais: 85 }
   );
-  assert.equal(remoteState.revision, 2);
-  assert.equal(getDriveRevision(), 1);
+  assert.deepEqual(
+    JSON.parse(mockLocalStorage.getItem('transpetro_custom_user_pref_v1')!),
+    { compact: true }
+  );
 
-  // 9. Falha de conexão -> erro claro, sem falsa confirmação
-  resetAllTestState();
-  (globalThis as any).fetch = async () => {
-    throw new Error('Network connection refused');
-  };
-  await assert.rejects(() => pushBackupToGoogleDrive(SCRIPT_URL), /Network connection refused/);
-  assert.equal(getDriveSyncValidated(), false);
-  assert.equal(getLastDriveSyncDate(), null);
-  assert.equal(getDriveRevision(), null);
+  // Timer restaurado deve vir pausado com segurança (nunca contando tempo offline)
+  const restoredTimer = JSON.parse(mockLocalStorage.getItem(STORAGE_KEYS.POMODORO_ACTIVE_STATE)!);
+  assert.equal(restoredTimer.isRunning, false);
+  assert.equal(restoredTimer.isPaused, true);
 
-  // 10. Proxy Express (/api/drive-sync/status & /api/drive-sync/request) injeta APPS_SCRIPT_SECRET apenas no servidor e bloqueia SSRF
-  const prevSecret = process.env.APPS_SCRIPT_SECRET;
-  process.env.APPS_SCRIPT_SECRET = 'test-only-ephemeral-secret';
-  let capturedUpstreamBody: any = null;
-  (globalThis as any).fetch = async (_url: string, init?: RequestInit) => {
-    capturedUpstreamBody = JSON.parse(String(init?.body || '{}'));
-    return {
-      ok: true,
-      status: 200,
-      text: async () =>
-        JSON.stringify({
-          success: true,
-          fileId: 'proxy-file-1',
-          fileName: 'Petrobras_Enfase_Operacao_Jr.json',
-          folder: 'BACKUP_PETROBRAS',
-          revision: 1,
-        }),
-    };
-  };
-
-  const app = createApp();
-  const server = app.listen(0);
-  try {
-    const addr = server.address() as any;
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
-
-    // Real fetch via http module or undici native (saved before global mock? Let's use node:http)
-    const http = await import('node:http');
-    const httpRequest = (
-      method: string,
-      reqPath: string,
-      payload?: any
-    ): Promise<{ status: number; body: any }> =>
-      new Promise((resolve, reject) => {
-        const req = http.request(
-          `${baseUrl}${reqPath}`,
-          {
-            method,
-            headers: payload ? { 'Content-Type': 'application/json' } : undefined,
-          },
-          (res) => {
-            let raw = '';
-            res.on('data', (chunk) => (raw += chunk));
-            res.on('end', () => {
-              resolve({ status: res.statusCode || 0, body: JSON.parse(raw) });
-            });
-          }
-        );
-        req.on('error', reject);
-        if (payload) req.write(JSON.stringify(payload));
-        req.end();
-      });
-
-    const statusResp = await httpRequest('GET', '/api/drive-sync/status');
-    assert.equal(statusResp.status, 200);
-    assert.equal(statusResp.body.secretConfigured, true);
-    assert.equal(JSON.stringify(statusResp.body).includes('test-only-ephemeral-secret'), false);
-
-    // SSRF guard: deve bloquear host arbitrário
-    const ssrfResp = await httpRequest('POST', '/api/drive-sync/request', {
-      action: 'read',
-      endpoint: 'https://evil.example.com/steal',
-    });
-    assert.equal(ssrfResp.status, 400);
-    assert.equal(ssrfResp.body.code, 'INVALID_ENDPOINT');
-
-    // Save válido via proxy injeta secret no upstream body
-    const saveProxyResp = await httpRequest('POST', '/api/drive-sync/request', {
-      action: 'save',
-      endpoint: SCRIPT_URL,
-      expectedRevision: 0,
-      payload: { version: '2.3', data: {} },
-    });
-    assert.equal(saveProxyResp.status, 200);
-    assert.equal(saveProxyResp.body.revision, 1);
-    assert.equal(capturedUpstreamBody.secret, 'test-only-ephemeral-secret');
-  } finally {
-    server.close();
-    if (prevSecret === undefined) delete process.env.APPS_SCRIPT_SECRET;
-    else process.env.APPS_SCRIPT_SECRET = prevSecret;
+  // Comparar 100% dos módulos re-exportados (exceto normalização de isRunning no timer)
+  const reExported = await generateValidatedBackupAsync();
+  for (const mod of BACKUP_MODULES_REGISTRY) {
+    if (mod.id === 'pomodoro_ativo') continue;
+    assert.deepEqual(
+      reExported.payload.data.localStorage[mod.primaryKey],
+      exported.payload.data.localStorage[mod.primaryKey],
+      `Divergência após restauração no módulo ${mod.id}`
+    );
   }
 });
+
+
 

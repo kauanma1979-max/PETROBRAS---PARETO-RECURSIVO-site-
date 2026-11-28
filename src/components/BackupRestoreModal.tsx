@@ -14,7 +14,6 @@ import {
   Copy,
   Check,
   Code2,
-  Cloud,
   ShieldCheck,
   RotateCcw,
   Loader2,
@@ -37,7 +36,6 @@ import {
   type BackupInspectionResult,
   type BackupIntegrityReport,
 } from '../utils/backupStorage';
-import { DriveSyncPanel } from './DriveSyncPanel';
 import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
 
@@ -45,7 +43,7 @@ interface BackupRestoreModalProps {
   isOpen: boolean;
   onClose: () => void;
   onDataRestored?: () => void;
-  initialTab?: 'drive' | 'file' | 'code';
+  initialTab?: 'file' | 'code';
 }
 
 const EXPORT_STAGE_LABELS: Record<BackupExportStage, string> = {
@@ -62,9 +60,9 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
   isOpen,
   onClose,
   onDataRestored,
-  initialTab = 'drive',
+  initialTab = 'file',
 }) => {
-  const [activeMode, setActiveMode] = useState<'drive' | 'file' | 'code'>(initialTab);
+  const [activeMode, setActiveMode] = useState<'file' | 'code'>(initialTab);
   const [stats, setStats] = useState<BackupStats>(getBackupStats());
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportStage, setExportStage] = useState<BackupExportStage | null>(null);
@@ -126,6 +124,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
         message: `Arquivo "${BACKUP_FILE_NAME}" validado (SHA-256) e baixado com ${bundle.report.totalModulesExported}/${bundle.report.totalModulesIdentified} módulos e ${bundle.report.totalRecords} registros.`,
       });
       refreshLocalViews();
+      setPreviewJson(bundle.jsonString);
     } catch (e: any) {
       setExportStage('error');
       setFeedback({
@@ -293,8 +292,8 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
       isOpen={isOpen}
       onClose={onClose}
       maxWidth="2xl"
-      title="Backup e Sincronização em Nuvem"
-      subtitle="Sincronize com o Google Drive ou salve e restaure seu progresso localmente"
+      title="Backup e Restauração"
+      subtitle="Exporte ou restaure seu progresso manualmente via arquivo .JSON ou código"
       icon={<Database className="w-5 h-5" />}
       footer={
         <div className="flex flex-wrap items-center justify-between gap-2 w-full">
@@ -380,20 +379,6 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={activeMode === 'drive'}
-            onClick={() => setActiveMode('drive')}
-            className={`flex-1 py-2.5 text-xs font-semibold border-b-2 flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-              activeMode === 'drive'
-                ? 'border-[#008542] text-[#006837] bg-[#E6F4EC]/50'
-                : 'border-transparent text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Cloud className="w-4 h-4" aria-hidden="true" />
-            <span>Google Drive (Nuvem)</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
             aria-selected={activeMode === 'file'}
             onClick={() => setActiveMode('file')}
             className={`flex-1 py-2.5 text-xs font-semibold border-b-2 flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
@@ -448,7 +433,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
           </div>
         )}
 
-        {lastIntegrityReport && activeMode !== 'drive' && (
+        {lastIntegrityReport && (
           <div className="bg-white border border-emerald-200 rounded-xl p-4 space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
               <div className="flex items-center gap-2 font-bold text-[#071F14]">
@@ -496,7 +481,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
         )}
 
         {/* Two-Step Inspection & Confirmation Panel before Overwriting */}
-        {pendingInspection && activeMode !== 'drive' && (
+        {pendingInspection && (
           <div className="bg-white border-2 border-[#008542]/40 rounded-xl p-4 sm:p-5 space-y-3.5 shadow-xs">
             <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
               <div>
@@ -641,17 +626,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
           </div>
         )}
 
-        {/* Mode 1: Google Drive Sync */}
-        {activeMode === 'drive' && (
-          <DriveSyncPanel
-            onSyncSuccess={() => {
-              refreshLocalViews();
-              if (onDataRestored) onDataRestored();
-            }}
-          />
-        )}
-
-        {/* Mode 2: File based Backup / Restore */}
+        {/* Mode 1: File based Backup / Restore */}
         {activeMode === 'file' && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="border border-slate-200 rounded-xl p-5 bg-white space-y-3 flex flex-col justify-between">

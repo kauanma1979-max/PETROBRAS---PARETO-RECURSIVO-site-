@@ -328,7 +328,7 @@ export function applyBackupRestoreSync(
   if (options?.preserveCurrentStateInStorage) {
     try {
       const currentBundle = generateCompleteBackupSync();
-      localStorage.setItem(PRE_RESTORE_SAFETY_KEY, currentBundle.jsonString);
+      localStorage.setItem(PRE_RESTORE_SAFETY_KEY, JSON.stringify(currentBundle.payload));
     } catch {
       // Não impede restauração se cota estiver apertada, pois rollbackSnapshot já está em RAM
     }
@@ -337,15 +337,33 @@ export function applyBackupRestoreSync(
   try {
     const incomingLocalMap = payload.data.localStorage || {};
 
-    // 1. Limpar chaves de dados/configurações do app atuais que NÃO existem mais no backup alvo
-    //    (mantém chaves excluídas e preserva configurações de Drive se não vierem no backup)
+    // 1. Limpar chaves do app atuais que NÃO existem mais no backup alvo
+    //    - Módulos 'data' e 'legacy' ausentes no backup sempre voltam ao estado limpo
+    //    - Em backups completos v2.3, 'settings' e chaves extras 'transpetro_*' ausentes também são removidas para espelhamento 1:1
     for (const mod of BACKUP_MODULES_REGISTRY) {
       if (mod.primaryKey in incomingLocalMap) {
         writeModuleToStorage(mod, incomingLocalMap[mod.primaryKey]);
-      } else if (mod.category === 'data') {
-        // Módulo ausente no backup -> volta ao estado limpo padrão do backup alvo
+      } else if (
+        mod.category === 'data' ||
+        mod.category === 'legacy' ||
+        !migration.migratedFromLegacy
+      ) {
         localStorage.removeItem(mod.primaryKey);
       }
+    }
+
+    if (!migration.migratedFromLegacy) {
+      const staleExtraKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key) continue;
+        if (EXCLUDED_STORAGE_KEYS.has(key)) continue;
+        if (REGISTERED_KEY_TO_MODULE.has(key)) continue;
+        if (isKnownAppKeyPrefix(key) && !(key in incomingLocalMap)) {
+          staleExtraKeys.push(key);
+        }
+      }
+      staleExtraKeys.forEach((k) => localStorage.removeItem(k));
     }
 
     // 2. Gravar chaves extras/não-registradas presentes no backup (sem descartar nada)
@@ -375,30 +393,35 @@ export function applyBackupRestoreSync(
       localStorage.removeItem(UNKNOWN_FIELDS_STORAGE_KEY);
     }
 
-    // 4. Validação pós-gravação: reler estado salvo e confirmar integridade
+    // 4. Validação pós-gravação: reler estado salvo e confirmar integridade integral de todos os módulos e chaves
     const postBundle = generateCompleteBackupSync();
-    if (!postBundle.report.valid) {
+    if (!postBundle.report.valid || !postBundle.report.complete) {
       throw new Error(
         postBundle.report.errors[0] || 'Falha na verificação pós-restauração dos dados gravados.'
       );
     }
 
-    // Confirmar que contagens críticas restauradas batem com o backup
-    const criticalModuleIds = [
-      'edital_verticalizado',
-      'caderno_erros',
-      'material_estudo_custom',
-      'material_links',
-      'cronograma_notas',
-      'foco_logs',
-    ];
-    for (const id of criticalModuleIds) {
-      const expected = preReport.recordCountsByModule[id] || 0;
-      const actual = postBundle.report.recordCountsByModule[id] || 0;
+    for (const mod of BACKUP_MODULES_REGISTRY) {
+      if (mod.id === 'pomodoro_ativo') continue; // normaliza cronômetro ativo intencionalmente na abertura
+      if (mod.category === 'settings' && migration.migratedFromLegacy) continue;
+      const expected = preReport.recordCountsByModule[mod.id] || 0;
+      const actual = postBundle.report.recordCountsByModule[mod.id] || 0;
       if (expected !== actual) {
         throw new Error(
-          `Divergência após restauração no módulo "${id}": esperado=${expected}, gravado=${actual}.`
+          `Divergência após restauração no módulo "${mod.moduleName}": esperado=${expected}, gravado=${actual}.`
         );
+      }
+    }
+
+    for (const k of Object.keys(incomingLocalMap)) {
+      if (EXCLUDED_STORAGE_KEYS.has(k)) continue;
+      const mod = REGISTERED_KEY_TO_MODULE.get(k);
+      if (mod?.id === 'pomodoro_ativo') continue;
+      if (mod?.isRawString && (incomingLocalMap[k] === null || incomingLocalMap[k] === undefined || incomingLocalMap[k] === '')) {
+        continue;
+      }
+      if (localStorage.getItem(k) === null) {
+        throw new Error(`Chave "${k}" ausente no armazenamento após a restauração.`);
       }
     }
 
