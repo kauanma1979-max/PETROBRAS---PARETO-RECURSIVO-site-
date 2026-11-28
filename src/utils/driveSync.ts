@@ -1,6 +1,7 @@
 /**
  * Google Drive Cloud Synchronization Utility — PETROBRAS PARETO RECURSIVO
- * Integrates via Google Apps Script (JSONP / REST) with safe merging, ID preservation, and integrity validation.
+ * Integrates via Google Apps Script (Backend Proxy + JSONP/REST fallback)
+ * with single-file identification, revision control, conflict blocking, and restoreFromRawData compatibility.
  */
 
 import {
@@ -18,7 +19,12 @@ import {
   generateCompleteBackupSync,
   generateValidatedBackupAsync,
 } from './backupSerializer';
-import { applyBackupRestoreSync } from './backupRestoreService';
+import {
+  inspectBackupObject,
+  type BackupInspectionResult,
+  type RestoreExecutionResult,
+} from './backupRestoreService';
+import { restoreFromRawData } from './backupStorage';
 import {
   buildIntegrityCanonicalTarget,
   computeSyncDigest,
@@ -31,20 +37,93 @@ import {
   type StudyResumeState,
 } from './studyFocusStorage';
 
+export const SCRIPT_URL =
+  'https://script.google.com/macros/s/AKfycby_152Iu-WYfPjxdnkVRuiIx8I3rYp45TJYLLU1uHO5qvRzZX0hWWrmc6KX9Gws9kfG/exec';
+export const DEFAULT_SCRIPT_URL = SCRIPT_URL;
+
 export const STORAGE_KEY_DRIVE_ENDPOINT = 'google_drive_sync_endpoint_v1';
 export const STORAGE_KEY_DRIVE_AUTO_SYNC = 'google_drive_auto_sync_v1';
 export const STORAGE_KEY_DRIVE_AUTO_PUSH = 'google_drive_auto_push_v1';
 export const STORAGE_KEY_DRIVE_VALIDATED = 'google_drive_sync_validated_v1';
 export const STORAGE_KEY_DRIVE_LAST_SYNC = 'google_drive_last_sync_date_v1';
 export const STORAGE_KEY_DRIVE_FILE_ID = 'google_drive_sync_file_id_v1';
+export const STORAGE_KEY_DRIVE_REVISION = 'google_drive_sync_revision_v1';
+export const STORAGE_KEY_DRIVE_DEVICE_ID = 'google_drive_sync_device_id_v1';
+export const STORAGE_KEY_DRIVE_LAST_OPERATION = 'google_drive_sync_last_operation_v1';
+export const STORAGE_KEY_DRIVE_FILE_NAME = 'google_drive_sync_file_name_v1';
+export const STORAGE_KEY_DRIVE_FOLDER_NAME = 'google_drive_sync_folder_name_v1';
 export const STORAGE_KEY_DRIVE_SAFETY_BACKUP = 'transpetro_pre_drive_sync_safety_backup_v1';
 
-export const GOOGLE_DRIVE_FILE_NAME = BACKUP_FILE_NAME; // 'PLATAFORMA TRANSPETRO.json'
+export const GOOGLE_DRIVE_FILE_NAME = LEGACY_BACKUP_FILE_NAME; // 'Petrobras_Enfase_Operacao_Jr.json'
+export const GOOGLE_DRIVE_LEGACY_FILE_NAME = BACKUP_FILE_NAME; // 'PLATAFORMA TRANSPETRO.json'
 export const GOOGLE_DRIVE_DEFAULT_FILE_PREFIX = 'PLATAFORMA TRANSPETRO';
 export const GOOGLE_DRIVE_ALT_FILE_PREFIX = 'Petrobras_Enfase_Operacao_Jr';
-export const GOOGLE_DRIVE_ALT_FILE_NAME = LEGACY_BACKUP_FILE_NAME;
+export const GOOGLE_DRIVE_ALT_FILE_NAME = BACKUP_FILE_NAME;
 export const GOOGLE_DRIVE_ACCOUNT_EMAIL = 'marianzo.cs@gmail.com';
-export const GOOGLE_DRIVE_BACKUP_FOLDER = 'backups';
+export const GOOGLE_DRIVE_BACKUP_FOLDER = 'BACKUP_PETROBRAS';
+export const GOOGLE_DRIVE_LEGACY_BACKUP_FOLDER = 'backups';
+
+export interface DriveOperationMeta {
+  operationId: string;
+  clientId: string;
+  action: 'init' | 'read' | 'save' | 'restore' | 'merge';
+  revision: number | null;
+  fileId?: string;
+  fileName?: string;
+  folder?: string;
+  timestamp: string;
+}
+
+export interface DriveRemoteEnvelope {
+  fileId: string | null;
+  fileName: string;
+  folder: string;
+  revision: number | null;
+  updated?: string;
+  created?: boolean;
+  payload: any;
+}
+
+export class DriveRevisionConflictError extends Error {
+  public readonly code = 'REVISION_CONFLICT';
+  public readonly remoteRevision: number | null;
+  public readonly expectedRevision: number | null;
+  public readonly fileId?: string;
+  public readonly fileName?: string;
+
+  constructor(
+    message: string,
+    details: {
+      remoteRevision?: number | null;
+      expectedRevision?: number | null;
+      fileId?: string;
+      fileName?: string;
+    } = {}
+  ) {
+    super(message);
+    this.name = 'DriveRevisionConflictError';
+    this.remoteRevision =
+      typeof details.remoteRevision === 'number' ? details.remoteRevision : null;
+    this.expectedRevision =
+      typeof details.expectedRevision === 'number' ? details.expectedRevision : null;
+    this.fileId = details.fileId;
+    this.fileName = details.fileName;
+  }
+}
+
+let lastRemoteEnvelopeMeta: {
+  fileId: string | null;
+  fileName: string;
+  folder: string;
+  revision: number | null;
+  updated?: string;
+} | null = null;
+
+export function consumeLastRemoteEnvelopeMeta() {
+  const current = lastRemoteEnvelopeMeta;
+  lastRemoteEnvelopeMeta = null;
+  return current;
+}
 
 export function normalizeAppsScriptUrl(url: string): string {
   if (!url) return '';
@@ -66,15 +145,24 @@ export function normalizeAppsScriptUrl(url: string): string {
 
 export function getDriveEndpoint(): string {
   try {
-    return localStorage.getItem(STORAGE_KEY_DRIVE_ENDPOINT) || '';
+    const stored = localStorage.getItem(STORAGE_KEY_DRIVE_ENDPOINT);
+    if (stored && stored.trim()) {
+      return stored.trim();
+    }
+    return DEFAULT_SCRIPT_URL;
   } catch {
-    return '';
+    return DEFAULT_SCRIPT_URL;
   }
 }
 
 export function setDriveEndpoint(url: string): void {
   try {
-    localStorage.setItem(STORAGE_KEY_DRIVE_ENDPOINT, url.trim());
+    const trimmed = url.trim();
+    if (!trimmed) {
+      localStorage.removeItem(STORAGE_KEY_DRIVE_ENDPOINT);
+    } else {
+      localStorage.setItem(STORAGE_KEY_DRIVE_ENDPOINT, trimmed);
+    }
   } catch (err) {
     console.error('Error saving drive endpoint', err);
   }
@@ -98,6 +186,111 @@ export function setDriveFileId(fileId: string | null): void {
     }
   } catch (err) {
     console.error('Error saving drive file id', err);
+  }
+}
+
+export function getDriveRevision(): number | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DRIVE_REVISION);
+    if (raw === null || raw === '') return null;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setDriveRevision(revision: number | null): void {
+  try {
+    if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) {
+      localStorage.removeItem(STORAGE_KEY_DRIVE_REVISION);
+    } else {
+      localStorage.setItem(STORAGE_KEY_DRIVE_REVISION, String(revision));
+    }
+  } catch (err) {
+    console.error('Error saving drive revision', err);
+  }
+}
+
+export function getDriveFileNameMeta(): string {
+  try {
+    const val = localStorage.getItem(STORAGE_KEY_DRIVE_FILE_NAME);
+    return val && val.trim() ? val.trim() : GOOGLE_DRIVE_FILE_NAME;
+  } catch {
+    return GOOGLE_DRIVE_FILE_NAME;
+  }
+}
+
+export function setDriveFileNameMeta(fileName: string | null): void {
+  try {
+    if (!fileName || !fileName.trim()) {
+      localStorage.removeItem(STORAGE_KEY_DRIVE_FILE_NAME);
+    } else {
+      localStorage.setItem(STORAGE_KEY_DRIVE_FILE_NAME, fileName.trim());
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getDriveFolderNameMeta(): string {
+  try {
+    const val = localStorage.getItem(STORAGE_KEY_DRIVE_FOLDER_NAME);
+    return val && val.trim() ? val.trim() : GOOGLE_DRIVE_BACKUP_FOLDER;
+  } catch {
+    return GOOGLE_DRIVE_BACKUP_FOLDER;
+  }
+}
+
+export function setDriveFolderNameMeta(folderName: string | null): void {
+  try {
+    if (!folderName || !folderName.trim()) {
+      localStorage.removeItem(STORAGE_KEY_DRIVE_FOLDER_NAME);
+    } else {
+      localStorage.setItem(STORAGE_KEY_DRIVE_FOLDER_NAME, folderName.trim());
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getOrCreateDriveDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(STORAGE_KEY_DRIVE_DEVICE_ID);
+    if (existing && existing.trim()) return existing.trim();
+    const created =
+      'petrobras-op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    localStorage.setItem(STORAGE_KEY_DRIVE_DEVICE_ID, created);
+    return created;
+  } catch {
+    return 'petrobras-op-local';
+  }
+}
+
+export function createDriveOperationId(): string {
+  return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+}
+
+export function getLastDriveOperation(): DriveOperationMeta | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DRIVE_LAST_OPERATION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setLastDriveOperation(meta: DriveOperationMeta | null): void {
+  try {
+    if (!meta) {
+      localStorage.removeItem(STORAGE_KEY_DRIVE_LAST_OPERATION);
+    } else {
+      localStorage.setItem(STORAGE_KEY_DRIVE_LAST_OPERATION, JSON.stringify(meta));
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -192,7 +385,7 @@ export function restorePreSyncSafetyBackup(): { success: boolean; message: strin
     if (!backup) {
       return { success: false, message: 'Nenhum backup de segurança anterior encontrado.' };
     }
-    const res = applyBackupRestoreSync(backup, { preserveCurrentStateInStorage: false });
+    const res = restoreFromRawData(backup);
     if (res.success) {
       localStorage.removeItem(STORAGE_KEY_DRIVE_SAFETY_BACKUP);
     }
@@ -374,7 +567,7 @@ export function mergeTranspetroBackupData(
       ? remoteData.calendarSelectedDate
       : undefined;
 
-  // 13. Mesclar mapa completo de localStorage (áreas custom, simulador, filtros, configurações, chaves extras)
+  // 13. Mesclar mapa completo de localStorage
   const mergedLocalStorage: Record<string, unknown> = {
     ...(remoteData.localStorage || {}),
     ...(localData.localStorage || {}),
@@ -407,7 +600,6 @@ export function mergeTranspetroBackupData(
     mergedLocalStorage[STORAGE_KEYS.BANCA_NOTES] = mergedBancaNotes;
   }
 
-  // Remover chaves excluídas caso existam
   EXCLUDED_STORAGE_KEYS.forEach((k) => {
     delete mergedLocalStorage[k];
   });
@@ -507,28 +699,141 @@ export function mergeTranspetroBackupData(
   return mergedPayload;
 }
 
-/**
- * Fetch Google Drive JSON via JSONP (com captura automática de fileId quando disponível)
- */
-export function fetchGoogleDriveDataViaJsonp(
-  endpoint: string,
+function shouldAttemptServerProxy(options?: { preferProxy?: boolean }): boolean {
+  if (typeof options?.preferProxy === 'boolean') return options.preferProxy;
+  return typeof document !== 'undefined';
+}
+
+export async function checkDriveProxyStatus(): Promise<{
+  proxyAvailable: boolean;
+  secretConfigured: boolean;
+}> {
+  if (typeof document === 'undefined') {
+    return { proxyAvailable: false, secretConfigured: false };
+  }
+  try {
+    const resp = await fetch('/api/drive-sync/status', { cache: 'no-store' });
+    if (!resp.ok || resp.headers.get('x-petrobras-drive-proxy') !== '1') {
+      return { proxyAvailable: false, secretConfigured: false };
+    }
+    const data = await resp.json();
+    return {
+      proxyAvailable: Boolean(data?.proxyAvailable),
+      secretConfigured: Boolean(data?.secretConfigured),
+    };
+  } catch {
+    return { proxyAvailable: false, secretConfigured: false };
+  }
+}
+
+async function tryProxyRequest(body: Record<string, unknown>): Promise<{
+  handled: boolean;
+  status: number;
+  data: any;
+}> {
+  try {
+    const resp = await fetch('/api/drive-sync/request', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+    const isProxy = resp.headers?.get?.('x-petrobras-drive-proxy') === '1';
+    if (!isProxy && resp.status === 404) {
+      return { handled: false, status: 404, data: null };
+    }
+
+    const rawText = await resp.text();
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = {
+        success: false,
+        code: 'INVALID_PROXY_RESPONSE',
+        error: 'Resposta inválida do servidor de sincronização.',
+      };
+    }
+    return { handled: true, status: resp.status, data: parsed };
+  } catch {
+    return { handled: false, status: 0, data: null };
+  }
+}
+
+function throwForRemoteFailure(status: number, data: any, fallbackMessage: string): never {
+  if (status === 409 || data?.code === 'REVISION_CONFLICT') {
+    throw new DriveRevisionConflictError(
+      data?.error ||
+        `Conflito de revisão: o arquivo no Google Drive está na revisão ${
+          data?.remoteRevision ?? 'mais recente'
+        }, enquanto este dispositivo esperava revisão ${
+          data?.expectedRevision ?? 'desconhecida'
+        }. Restaure ou mescle do Drive antes de salvar.`,
+      {
+        remoteRevision:
+          typeof data?.remoteRevision === 'number' ? data.remoteRevision : null,
+        expectedRevision:
+          typeof data?.expectedRevision === 'number' ? data.expectedRevision : null,
+        fileId: typeof data?.fileId === 'string' ? data.fileId : undefined,
+        fileName: typeof data?.fileName === 'string' ? data.fileName : undefined,
+      }
+    );
+  }
+  const err: any = new Error(data?.error || fallbackMessage);
+  if (data?.code) err.code = data.code;
+  err.status = status;
+  throw err;
+}
+
+function extractDriveEnvelope(rawResponse: any): DriveRemoteEnvelope {
+  if (!rawResponse || typeof rawResponse !== 'object') {
+    throw new Error('O JSON recebido do Google Drive é inválido.');
+  }
+  if (rawResponse.error || rawResponse.success === false) {
+    throw new Error(rawResponse.error || 'Falha ao consultar arquivo no Google Drive.');
+  }
+
+  if (rawResponse.__driveEnvelope) {
+    return {
+      fileId:
+        typeof rawResponse.fileId === 'string' && rawResponse.fileId.trim()
+          ? rawResponse.fileId.trim()
+          : null,
+      fileName:
+        typeof rawResponse.fileName === 'string' && rawResponse.fileName.trim()
+          ? rawResponse.fileName.trim()
+          : GOOGLE_DRIVE_FILE_NAME,
+      folder:
+        typeof rawResponse.folder === 'string' && rawResponse.folder.trim()
+          ? rawResponse.folder.trim()
+          : GOOGLE_DRIVE_BACKUP_FOLDER,
+      revision:
+        typeof rawResponse.revision === 'number' && Number.isInteger(rawResponse.revision)
+          ? rawResponse.revision
+          : null,
+      updated: typeof rawResponse.updated === 'string' ? rawResponse.updated : undefined,
+      created: Boolean(rawResponse.created),
+      payload: rawResponse.payload ?? null,
+    };
+  }
+
+  return {
+    fileId: getDriveFileId(),
+    fileName: getDriveFileNameMeta(),
+    folder: getDriveFolderNameMeta(),
+    revision: getDriveRevision(),
+    payload: rawResponse,
+  };
+}
+
+function fetchViaJsonpInternal(
+  normalizedUrl: string,
+  action: 'init' | 'read',
   onStatusChange?: (statusText: string) => void
 ): Promise<any> {
   return new Promise((resolve, reject) => {
-    const normalized = normalizeAppsScriptUrl(endpoint);
-
-    if (!normalized || !normalized.startsWith('https://script.google.com/')) {
-      const err = 'Configure a URL do Apps Script (deve iniciar com https://script.google.com/).';
-      if (onStatusChange) onStatusChange(err);
-      return reject(new Error(err));
-    }
-
-    if (normalized !== endpoint) {
-      setDriveEndpoint(normalized);
-    }
-
-    if (onStatusChange) onStatusChange('Buscando dados no Google Drive...');
-
     let scriptAtual: HTMLScriptElement | null = null;
     let timeoutAtual: any = null;
     let callbackAtual: string | null = null;
@@ -552,45 +857,7 @@ export function fetchGoogleDriveDataViaJsonp(
 
     (window as any)[nomeCallback] = (resposta: any) => {
       limpar();
-
-      if (!resposta || typeof resposta !== 'object') {
-        const msg = 'O JSON recebido do Google Drive é inválido.';
-        if (onStatusChange) onStatusChange(msg);
-        return reject(new Error(msg));
-      }
-
-      if (resposta.error) {
-        const msg = resposta.error;
-        if (onStatusChange) onStatusChange(msg);
-        return reject(new Error(msg));
-      }
-
-      // Desembrulha envelope v2.3 { __driveEnvelope: true, fileId, fileName, payload }
-      let dados = resposta;
-      if (resposta.__driveEnvelope && resposta.payload && typeof resposta.payload === 'object') {
-        if (typeof resposta.fileId === 'string' && resposta.fileId.trim()) {
-          setDriveFileId(resposta.fileId);
-        }
-        dados = resposta.payload;
-      }
-
-      if (onStatusChange) onStatusChange('Dados recebidos. Integrando...');
-
-      try {
-        window.dispatchEvent(
-          new CustomEvent('drive-json-loaded', {
-            detail: dados,
-          })
-        );
-      } catch (err) {
-        console.error('Error dispatching drive-json-loaded', err);
-      }
-
-      if (onStatusChange) {
-        onStatusChange('Dados recebidos com sucesso!');
-      }
-
-      resolve(dados);
+      resolve(resposta);
     };
 
     script.onerror = () => {
@@ -598,7 +865,7 @@ export function fetchGoogleDriveDataViaJsonp(
       const msg = 'Falha no acesso. Confira a URL e as permissões.';
       if (onStatusChange) onStatusChange(msg);
       const err: any = new Error(msg);
-      err.normalizedUrl = normalized;
+      err.normalizedUrl = normalizedUrl;
       err.isPermissionOrUrlError = true;
       reject(err);
     };
@@ -612,12 +879,18 @@ export function fetchGoogleDriveDataViaJsonp(
     }, 16000);
 
     const knownFileId = getDriveFileId();
-    const separador = normalized.includes('?') ? '&' : '?';
+    const separador = normalizedUrl.includes('?') ? '&' : '?';
     script.src =
-      normalized +
+      normalizedUrl +
       separador +
       'callback=' +
       encodeURIComponent(nomeCallback) +
+      '&action=' +
+      encodeURIComponent(action) +
+      '&fileName=' +
+      encodeURIComponent(GOOGLE_DRIVE_FILE_NAME) +
+      '&folderName=' +
+      encodeURIComponent(GOOGLE_DRIVE_BACKUP_FOLDER) +
       '&envelope=1' +
       (knownFileId ? '&fileId=' + encodeURIComponent(knownFileId) : '') +
       '&_=' +
@@ -627,6 +900,228 @@ export function fetchGoogleDriveDataViaJsonp(
   });
 }
 
+async function fetchActionRaw(
+  normalizedUrl: string,
+  action: 'init' | 'read',
+  onStatusChange?: (statusText: string) => void,
+  options?: { preferProxy?: boolean }
+): Promise<any> {
+  const knownFileId = getDriveFileId();
+  const operationId = createDriveOperationId();
+  const clientId = getOrCreateDriveDeviceId();
+
+  if (shouldAttemptServerProxy(options)) {
+    const proxyRes = await tryProxyRequest({
+      action,
+      endpoint: normalizedUrl,
+      fileId: knownFileId,
+      fileName: GOOGLE_DRIVE_FILE_NAME,
+      folderName: GOOGLE_DRIVE_BACKUP_FOLDER,
+      operationId,
+      clientId,
+    });
+
+    if (proxyRes.handled) {
+      if (proxyRes.status >= 400 || proxyRes.data?.error || proxyRes.data?.success === false) {
+        throwForRemoteFailure(
+          proxyRes.status,
+          proxyRes.data,
+          'Falha ao consultar arquivo no Google Drive.'
+        );
+      }
+      return proxyRes.data;
+    }
+  }
+
+  // Fallback in browser without backend proxy: JSONP
+  if (typeof document !== 'undefined') {
+    return fetchViaJsonpInternal(normalizedUrl, action, onStatusChange);
+  }
+
+  // Node / unit-test fallback via fetch GET
+  const target = new URL(normalizedUrl);
+  target.searchParams.set('action', action);
+  target.searchParams.set('envelope', '1');
+  target.searchParams.set('fileName', GOOGLE_DRIVE_FILE_NAME);
+  target.searchParams.set('folderName', GOOGLE_DRIVE_BACKUP_FOLDER);
+  if (knownFileId) target.searchParams.set('fileId', knownFileId);
+  target.searchParams.set('operationId', operationId);
+  target.searchParams.set('clientId', clientId);
+  target.searchParams.set('_', String(Date.now()));
+
+  const resp = await fetch(target.toString(), { method: 'GET' });
+  if (!resp.ok) {
+    throw new Error(`Falha ao consultar Google Apps Script (HTTP ${resp.status}).`);
+  }
+  const rawText = await resp.text();
+  let parsed: any;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error(
+      'O Apps Script retornou uma resposta não-JSON. Confira as permissões da implantação.'
+    );
+  }
+  if (parsed?.error || parsed?.success === false) {
+    throwForRemoteFailure(resp.status, parsed, 'Falha ao consultar Google Drive.');
+  }
+  return parsed;
+}
+
+/**
+ * Inicializa / localiza o arquivo único no Google Drive (BACKUP_PETROBRAS/Petrobras_Enfase_Operacao_Jr.json)
+ */
+export async function initGoogleDriveBackup(
+  endpoint: string = getDriveEndpoint(),
+  onStatusChange?: (statusText: string) => void,
+  options?: { preferProxy?: boolean }
+): Promise<DriveRemoteEnvelope> {
+  const normalized = normalizeAppsScriptUrl(endpoint || DEFAULT_SCRIPT_URL);
+  if (!normalized || !normalized.startsWith('https://script.google.com/')) {
+    const err = 'Configure a URL do Apps Script (deve iniciar com https://script.google.com/).';
+    onStatusChange?.(err);
+    throw new Error(err);
+  }
+
+  onStatusChange?.(
+    `Localizando "${GOOGLE_DRIVE_BACKUP_FOLDER}/${GOOGLE_DRIVE_FILE_NAME}" no Google Drive...`
+  );
+
+  const raw = await fetchActionRaw(normalized, 'init', onStatusChange, options);
+  const envelope = extractDriveEnvelope(raw);
+
+  if (envelope.fileId) {
+    setDriveFileId(envelope.fileId);
+  }
+  setDriveFileNameMeta(envelope.fileName);
+  setDriveFolderNameMeta(envelope.folder);
+  if (envelope.revision !== null) {
+    setDriveRevision(envelope.revision);
+  }
+
+  setLastDriveOperation({
+    operationId: createDriveOperationId(),
+    clientId: getOrCreateDriveDeviceId(),
+    action: 'init',
+    revision: envelope.revision,
+    fileId: envelope.fileId || undefined,
+    fileName: envelope.fileName,
+    folder: envelope.folder,
+    timestamp: new Date().toLocaleString('pt-BR'),
+  });
+
+  onStatusChange?.(
+    envelope.created
+      ? `Arquivo "${envelope.folder}/${envelope.fileName}" criado no Drive (Revisão ${envelope.revision ?? 0}).`
+      : `Arquivo "${envelope.folder}/${envelope.fileName}" localizado (Revisão ${envelope.revision ?? 0}).`
+  );
+
+  return envelope;
+}
+
+/**
+ * Consulta o JSON remoto no Google Drive sem alterar dados locais.
+ */
+export async function readGoogleDriveBackup(
+  endpoint: string = getDriveEndpoint(),
+  onStatusChange?: (statusText: string) => void,
+  options?: { preferProxy?: boolean }
+): Promise<DriveRemoteEnvelope> {
+  const normalized = normalizeAppsScriptUrl(endpoint || DEFAULT_SCRIPT_URL);
+  if (!normalized || !normalized.startsWith('https://script.google.com/')) {
+    const err = 'Configure a URL do Apps Script (deve iniciar com https://script.google.com/).';
+    onStatusChange?.(err);
+    throw new Error(err);
+  }
+
+  onStatusChange?.('Consultando JSON no Google Drive...');
+  const raw = await fetchActionRaw(normalized, 'read', onStatusChange, options);
+  const envelope = extractDriveEnvelope(raw);
+
+  if (envelope.fileId) {
+    setDriveFileId(envelope.fileId);
+  }
+  setDriveFileNameMeta(envelope.fileName);
+  setDriveFolderNameMeta(envelope.folder);
+
+  setLastDriveOperation({
+    operationId: createDriveOperationId(),
+    clientId: getOrCreateDriveDeviceId(),
+    action: 'read',
+    revision: envelope.revision,
+    fileId: envelope.fileId || undefined,
+    fileName: envelope.fileName,
+    folder: envelope.folder,
+    timestamp: new Date().toLocaleString('pt-BR'),
+  });
+
+  onStatusChange?.(
+    `Arquivo "${envelope.fileName}" consultado${
+      envelope.revision !== null ? ` (Revisão ${envelope.revision})` : ''
+    }.`
+  );
+
+  return envelope;
+}
+
+/**
+ * Consulta e dispara evento de integração (compatibilidade com fluxo drive-json-loaded e auto-sync).
+ */
+export async function fetchGoogleDriveDataViaJsonp(
+  endpoint: string = getDriveEndpoint(),
+  onStatusChange?: (statusText: string) => void,
+  options?: { preferProxy?: boolean }
+): Promise<any> {
+  const normalized = normalizeAppsScriptUrl(endpoint || DEFAULT_SCRIPT_URL);
+
+  if (!normalized || !normalized.startsWith('https://script.google.com/')) {
+    const err = 'Configure a URL do Apps Script (deve iniciar com https://script.google.com/).';
+    if (onStatusChange) onStatusChange(err);
+    throw new Error(err);
+  }
+
+  if (endpoint && normalized !== endpoint && localStorage.getItem(STORAGE_KEY_DRIVE_ENDPOINT)) {
+    setDriveEndpoint(normalized);
+  }
+
+  if (onStatusChange) onStatusChange('Buscando dados no Google Drive...');
+
+  const envelope = await readGoogleDriveBackup(normalized, onStatusChange, options);
+  const dados = envelope.payload;
+
+  if (!dados || typeof dados !== 'object') {
+    const msg = 'O JSON recebido do Google Drive é inválido ou vazio.';
+    if (onStatusChange) onStatusChange(msg);
+    throw new Error(msg);
+  }
+
+  lastRemoteEnvelopeMeta = {
+    fileId: envelope.fileId,
+    fileName: envelope.fileName,
+    folder: envelope.folder,
+    revision: envelope.revision,
+    updated: envelope.updated,
+  };
+
+  if (onStatusChange) onStatusChange('Dados recebidos. Validando e integrando...');
+
+  try {
+    window.dispatchEvent(
+      new CustomEvent('drive-json-loaded', {
+        detail: dados,
+      })
+    );
+  } catch (err) {
+    console.error('Error dispatching drive-json-loaded', err);
+  }
+
+  if (onStatusChange) {
+    onStatusChange('Dados recebidos com sucesso!');
+  }
+
+  return dados;
+}
+
 export function buildDevicePairingLink(baseUrl: string, endpoint: string): string {
   const cleanBase = (baseUrl || '').trim().replace(/\/+$/, '');
   const normalizedEndpoint = normalizeAppsScriptUrl(endpoint);
@@ -634,109 +1129,334 @@ export function buildDevicePairingLink(baseUrl: string, endpoint: string): strin
   return `${cleanBase}?driveEndpoint=${encodeURIComponent(normalizedEndpoint)}`;
 }
 
+/**
+ * Salvar: Aplicativo -> Google Drive (coleta integral validada SHA-256 + controle de revisão).
+ */
 export async function pushBackupToGoogleDrive(
-  endpoint: string,
+  endpoint: string = getDriveEndpoint(),
   onStatusChange?: (statusText: string) => void,
-  options?: { allowCreateIfMissing?: boolean }
-): Promise<{ success: boolean; message: string; fileId?: string }> {
-  const normalized = normalizeAppsScriptUrl(endpoint);
+  options?: {
+    allowCreateIfMissing?: boolean;
+    expectedRevision?: number | null;
+    preferProxy?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  message: string;
+  fileId?: string;
+  fileName: string;
+  folder: string;
+  revision: number | null;
+  operationId: string;
+}> {
+  const normalized = normalizeAppsScriptUrl(endpoint || DEFAULT_SCRIPT_URL);
   if (!normalized || !normalized.startsWith('https://script.google.com/')) {
     const errMsg = 'Configure a URL do Apps Script (deve iniciar com https://script.google.com/).';
     onStatusChange?.(errMsg);
     throw new Error(errMsg);
   }
 
-  if (normalized !== endpoint) {
+  if (endpoint && normalized !== endpoint && localStorage.getItem(STORAGE_KEY_DRIVE_ENDPOINT)) {
     setDriveEndpoint(normalized);
   }
 
-  onStatusChange?.('Validando integridade do backup completo (SHA-256)...');
+  onStatusChange?.('Coletando todos os módulos e validando integridade (SHA-256)...');
   const validatedBundle = await generateValidatedBackupAsync();
 
   const knownFileId = getDriveFileId();
+  const expectedRevision =
+    options?.expectedRevision !== undefined ? options.expectedRevision : getDriveRevision();
+  const operationId = createDriveOperationId();
+  const clientId = getOrCreateDriveDeviceId();
+
   const requestEnvelope = {
     __driveWriteRequest: true,
+    action: 'save',
     targetFileId: knownFileId,
     expectedFileName: GOOGLE_DRIVE_FILE_NAME,
     expectedFolder: GOOGLE_DRIVE_BACKUP_FOLDER,
+    expectedRevision,
+    operationId,
+    clientId,
     allowCreateIfMissing: options?.allowCreateIfMissing ?? !knownFileId,
     payload: validatedBundle.payload,
   };
 
-  onStatusChange?.('Enviando backup validado para o Google Drive...');
-  const response = await fetch(normalized, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8',
-    },
-    body: JSON.stringify(requestEnvelope),
-  });
+  onStatusChange?.('Enviando backup completo para o Google Drive...');
 
-  if (!response.ok) {
-    throw new Error(
-      `Falha ao enviar dados (${response.status}). Confira a implantação do Apps Script.`
-    );
+  let status = 200;
+  let data: any;
+
+  if (shouldAttemptServerProxy(options)) {
+    const proxyRes = await tryProxyRequest({
+      action: 'save',
+      endpoint: normalized,
+      fileId: knownFileId,
+      fileName: GOOGLE_DRIVE_FILE_NAME,
+      folderName: GOOGLE_DRIVE_BACKUP_FOLDER,
+      expectedRevision,
+      operationId,
+      clientId,
+      allowCreateIfMissing: requestEnvelope.allowCreateIfMissing,
+      payload: validatedBundle.payload,
+    });
+
+    if (proxyRes.handled) {
+      status = proxyRes.status;
+      data = proxyRes.data;
+    }
   }
 
-  const rawText = await response.text();
-  let data: any;
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    throw new Error(
-      'O Apps Script retornou uma resposta inesperada (não-JSON). Verifique se a implantação está publicada para "Qualquer pessoa" e utilizando o Código.gs atualizado.'
-    );
+  if (data === undefined) {
+    const response = await fetch(normalized, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify(requestEnvelope),
+    });
+
+    status = response.status;
+    const rawText = await response.text();
+
+    if (!response.ok && status !== 409) {
+      throw new Error(
+        `Falha ao enviar dados (${response.status}). Confira a implantação do Apps Script.`
+      );
+    }
+
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        'O Apps Script retornou uma resposta inesperada (não-JSON). Verifique se a implantação está publicada para "Qualquer pessoa" e utilizando o Código.gs atualizado.'
+      );
+    }
+  }
+
+  if (status === 409 || data?.code === 'REVISION_CONFLICT') {
+    throwForRemoteFailure(409, data, 'Conflito de revisão detectado.');
   }
 
   if (!data || data.success !== true) {
-    throw new Error(
-      data?.error || 'O Google Apps Script recusou ou falhou ao gravar o arquivo no Google Drive.'
+    throwForRemoteFailure(
+      status,
+      data,
+      'O Google Apps Script recusou ou falhou ao gravar o arquivo no Google Drive.'
     );
   }
 
-  if (typeof data.fileId === 'string' && data.fileId.trim()) {
-    setDriveFileId(data.fileId);
+  const resolvedFileId =
+    typeof data.fileId === 'string' && data.fileId.trim()
+      ? data.fileId.trim()
+      : knownFileId || undefined;
+  if (resolvedFileId) {
+    setDriveFileId(resolvedFileId);
   }
+
+  const resolvedFileName =
+    typeof data.fileName === 'string' && data.fileName.trim()
+      ? data.fileName.trim()
+      : GOOGLE_DRIVE_FILE_NAME;
+  const resolvedFolder =
+    typeof data.folder === 'string' && data.folder.trim()
+      ? data.folder.trim()
+      : GOOGLE_DRIVE_BACKUP_FOLDER;
+
+  const nextRevision =
+    typeof data.revision === 'number' && Number.isInteger(data.revision) && data.revision >= 0
+      ? data.revision
+      : (expectedRevision ?? 0) + 1;
+
+  setDriveFileNameMeta(resolvedFileName);
+  setDriveFolderNameMeta(resolvedFolder);
+  setDriveRevision(nextRevision);
+  setDriveSyncValidated(true);
+  const nowFormatted = new Date().toLocaleString('pt-BR');
+  setLastDriveSyncDate(nowFormatted);
+  setLastDriveOperation({
+    operationId: typeof data.operationId === 'string' ? data.operationId : operationId,
+    clientId,
+    action: 'save',
+    revision: nextRevision,
+    fileId: resolvedFileId,
+    fileName: resolvedFileName,
+    folder: resolvedFolder,
+    timestamp: nowFormatted,
+  });
 
   const message =
     data.message ||
-    `Arquivo "${GOOGLE_DRIVE_BACKUP_FOLDER}/${GOOGLE_DRIVE_FILE_NAME}" atualizado com sucesso no Google Drive!`;
+    `Arquivo "${resolvedFolder}/${resolvedFileName}" atualizado no Google Drive (Revisão ${nextRevision})!`;
 
-  setDriveSyncValidated(true);
-  setLastDriveSyncDate(new Date().toLocaleString('pt-BR'));
   onStatusChange?.(message);
 
   return {
     success: true,
     message,
-    fileId: typeof data.fileId === 'string' ? data.fileId : knownFileId || undefined,
+    fileId: resolvedFileId,
+    fileName: resolvedFileName,
+    folder: resolvedFolder,
+    revision: nextRevision,
+    operationId: typeof data.operationId === 'string' ? data.operationId : operationId,
+  };
+}
+
+/**
+ * Restaurar: Google Drive -> Aplicativo
+ * Valida o JSON remoto e restaura usando estritamente restoreFromRawData (backupStorage.ts).
+ */
+export async function restoreBackupFromGoogleDrive(
+  endpoint: string = getDriveEndpoint(),
+  onStatusChange?: (statusText: string) => void,
+  options?: {
+    mode?: 'restore' | 'merge';
+    preferProxy?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  message: string;
+  fileId: string | null;
+  fileName: string;
+  folder: string;
+  revision: number | null;
+  inspection: BackupInspectionResult;
+  restoreResult: RestoreExecutionResult;
+}> {
+  const mode = options?.mode || 'restore';
+  const envelope = await readGoogleDriveBackup(endpoint, onStatusChange, {
+    preferProxy: options?.preferProxy,
+  });
+
+  if (!envelope.payload || typeof envelope.payload !== 'object') {
+    throw new Error(
+      `O arquivo "${envelope.fileName}" no Google Drive está vazio ou ainda não possui backup salvo.`
+    );
+  }
+
+  onStatusChange?.('Validando estrutura e integridade do backup remoto...');
+  const inspection = await inspectBackupObject(envelope.payload);
+  if (!inspection.canRestore || !inspection.migratedPayload) {
+    throw new Error(
+      inspection.errors[0] ||
+        'Backup remoto inválido ou corrompido. Restauração abortada sem alterar dados locais.'
+    );
+  }
+
+  savePreSyncSafetyBackup();
+
+  onStatusChange?.('Restaurando módulos no aplicativo via restoreFromRawData...');
+  const dataToApply =
+    mode === 'merge'
+      ? mergeTranspetroBackupData(
+          generateCompleteBackupSync().payload,
+          inspection.migratedPayload
+        )
+      : inspection.migratedPayload;
+
+  const restoreResult = restoreFromRawData(dataToApply);
+  if (!restoreResult.success) {
+    throw new Error(
+      restoreResult.message || 'Falha ao restaurar os dados recebidos do Google Drive.'
+    );
+  }
+
+  if (envelope.fileId) {
+    setDriveFileId(envelope.fileId);
+  }
+  setDriveFileNameMeta(envelope.fileName);
+  setDriveFolderNameMeta(envelope.folder);
+  if (envelope.revision !== null) {
+    setDriveRevision(envelope.revision);
+  }
+  setDriveSyncValidated(true);
+  const nowFormatted = new Date().toLocaleString('pt-BR');
+  setLastDriveSyncDate(nowFormatted);
+  setLastDriveOperation({
+    operationId: createDriveOperationId(),
+    clientId: getOrCreateDriveDeviceId(),
+    action: mode,
+    revision: envelope.revision,
+    fileId: envelope.fileId || undefined,
+    fileName: envelope.fileName,
+    folder: envelope.folder,
+    timestamp: nowFormatted,
+  });
+
+  const message =
+    mode === 'merge'
+      ? `Backup "${envelope.fileName}" mesclado com sucesso${
+          envelope.revision !== null ? ` (Revisão ${envelope.revision})` : ''
+        }!`
+      : `Dados restaurados de "${envelope.folder}/${envelope.fileName}"${
+          envelope.revision !== null ? ` (Revisão ${envelope.revision})` : ''
+        }!`;
+
+  onStatusChange?.(message);
+
+  return {
+    success: true,
+    message,
+    fileId: envelope.fileId,
+    fileName: envelope.fileName,
+    folder: envelope.folder,
+    revision: envelope.revision,
+    inspection,
+    restoreResult,
   };
 }
 
 export async function syncBidirectionalWithGoogleDrive(
-  endpoint: string,
-  onStatusChange?: (statusText: string) => void
-): Promise<void> {
+  endpoint: string = getDriveEndpoint(),
+  onStatusChange?: (statusText: string) => void,
+  options?: { preferProxy?: boolean }
+): Promise<{
+  revision: number | null;
+  fileId?: string;
+  fileName: string;
+  folder: string;
+}> {
   let foundExistingRemote = false;
+  let remoteRevision: number | null = null;
+
   try {
-    await fetchGoogleDriveDataViaJsonp(endpoint, onStatusChange);
+    const mergedRes = await restoreBackupFromGoogleDrive(endpoint, onStatusChange, {
+      mode: 'merge',
+      preferProxy: options?.preferProxy,
+    });
     foundExistingRemote = true;
+    remoteRevision = mergedRes.revision;
   } catch (err: any) {
     const msg = String(err?.message || '');
-    if (!msg.includes('não foi encontrado') && !msg.includes('Nenhum arquivo')) {
+    if (
+      !msg.includes('não foi encontrado') &&
+      !msg.includes('Nenhum arquivo') &&
+      !msg.includes('vazio') &&
+      !msg.includes('não possui backup salvo')
+    ) {
       throw err;
     }
     onStatusChange?.('Nenhum backup prévio localizado no Drive. Criando arquivo inicial...');
   }
 
-  await pushBackupToGoogleDrive(endpoint, onStatusChange, {
+  const pushRes = await pushBackupToGoogleDrive(endpoint, onStatusChange, {
     allowCreateIfMissing: !foundExistingRemote && !getDriveFileId(),
+    expectedRevision: foundExistingRemote ? remoteRevision : getDriveRevision() ?? 0,
+    preferProxy: options?.preferProxy,
   });
+
+  return {
+    revision: pushRes.revision,
+    fileId: pushRes.fileId,
+    fileName: pushRes.fileName,
+    folder: pushRes.folder,
+  };
 }
 
 /**
- * Retorna o código do Google Apps Script configurado para a conta marianzo.cs@gmail.com
- * e para a pasta "backups" com atualização determinística pelo ID do arquivo existente.
+ * Retorna o código do Google Apps Script configurado para marianzo.cs@gmail.com
+ * com pasta BACKUP_PETROBRAS, arquivo único Petrobras_Enfase_Operacao_Jr.json,
+ * controle de revisão atômico (LockService) e verificação opcional de SYNC_SECRET.
  */
 export function getGoogleAppsScriptTemplate(
   targetFileName: string = GOOGLE_DRIVE_FILE_NAME,
@@ -747,28 +1467,35 @@ export function getGoogleAppsScriptTemplate(
 // GOOGLE APPS SCRIPT — SINCRONIZAÇÃO PETROBRAS PARETO RECURSIVO
 // Conta Google: ${targetAccountEmail}
 // Pasta no Google Drive: "${targetFolderName}"
-// Arquivo padrão no Google Drive: "${targetFolderName}/${targetFileName}"
+// Arquivo único de backup: "${targetFolderName}/${targetFileName}"
 // ============================================================================
 //
 // PASSO A PASSO PARA ATIVAR / ATUALIZAR:
 // 1. Faça login em https://script.google.com usando a conta ${targetAccountEmail}
 // 2. Cole este script completo em Código.gs e salve (Ctrl+S)
-// 3. Clique em "Implantar" > "Gerenciar implantações" > Editar > "Nova versão" (ou "Nova implantação")
-// 4. Configure:
+// 3. (Opcional recomendado) Em Configurações do Projeto > Propriedades do script,
+//    adicione SYNC_SECRET com o mesmo valor configurado em APPS_SCRIPT_SECRET no servidor
+// 4. Clique em "Implantar" > "Gerenciar implantações" > Editar > "Nova versão"
 //    - Tipo: "Aplicativo da Web"
 //    - Executar como: "Eu (${targetAccountEmail})"
 //    - QUEM TEM ACESSO: "Qualquer pessoa"
-// 5. Autorize o acesso ao Drive e cole a URL /exec no aplicativo!
 // ============================================================================
 
 var TARGET_FOLDER_NAME = "${targetFolderName}";
 var TARGET_FILE_NAME = "${targetFileName}";
-var LEGACY_FILE_NAME = "${LEGACY_BACKUP_FILE_NAME}";
+var LEGACY_FOLDER_NAME = "${GOOGLE_DRIVE_LEGACY_BACKUP_FOLDER}";
+var LEGACY_FILE_NAME = "${GOOGLE_DRIVE_LEGACY_FILE_NAME}";
 var EXPECTED_ACCOUNT = "${targetAccountEmail}";
 
-function findBackupFolder() {
+function verifySecretIfConfigured(providedSecret) {
+  var expected = PropertiesService.getScriptProperties().getProperty("SYNC_SECRET");
+  if (!expected) return true;
+  return Boolean(providedSecret) && String(providedSecret) === String(expected);
+}
+
+function findFolderByName(name) {
   var folders = DriveApp.getFolders();
-  var targetLower = TARGET_FOLDER_NAME.toLowerCase();
+  var targetLower = String(name || "").toLowerCase();
   while (folders.hasNext()) {
     var folder = folders.next();
     if (!folder.isTrashed() && folder.getName().trim().toLowerCase() === targetLower) {
@@ -778,10 +1505,44 @@ function findBackupFolder() {
   return null;
 }
 
+function findBackupFolder() {
+  return findFolderByName(TARGET_FOLDER_NAME) || findFolderByName(LEGACY_FOLDER_NAME);
+}
+
 function getOrCreateBackupFolder() {
-  var existing = findBackupFolder();
+  var existing = findFolderByName(TARGET_FOLDER_NAME);
   if (existing) return existing;
   return DriveApp.createFolder(TARGET_FOLDER_NAME);
+}
+
+function readFileRevisionMeta(file) {
+  try {
+    var desc = file.getDescription() || "";
+    if (desc && desc.charAt(0) === "{") {
+      var meta = JSON.parse(desc);
+      if (meta && meta.__driveSyncMeta && typeof meta.revision === "number") {
+        return meta;
+      }
+    }
+  } catch (err) {}
+  try {
+    var raw = file.getBlob().getDataAsString("UTF-8").trim();
+    if (!raw || raw === "{}") {
+      return { __driveSyncMeta: true, revision: 0 };
+    }
+  } catch (e2) {}
+  return { __driveSyncMeta: true, revision: 0 };
+}
+
+function writeFileRevisionMeta(file, revision, operationId, clientId) {
+  var meta = {
+    __driveSyncMeta: true,
+    revision: revision,
+    operationId: operationId || "",
+    clientId: clientId || "",
+    updatedAt: new Date().toISOString()
+  };
+  file.setDescription(JSON.stringify(meta));
 }
 
 function collectMatchingFiles(fileIterator, matchingFiles) {
@@ -793,7 +1554,7 @@ function collectMatchingFiles(fileIterator, matchingFiles) {
 
     var isPrimaryExact = (lower === TARGET_FILE_NAME.toLowerCase());
     var isLegacyExact = (lower === LEGACY_FILE_NAME.toLowerCase() || lower === "petrobras_enfase_operacao_jr");
-    var startsWith = (lower.indexOf("plataforma transpetro") === 0 || lower.indexOf("petrobras_enfase_operacao_jr") === 0);
+    var startsWith = (lower.indexOf("petrobras_enfase_operacao_jr") === 0 || lower.indexOf("plataforma transpetro") === 0);
 
     if (isPrimaryExact || isLegacyExact || startsWith) {
       matchingFiles.push({
@@ -822,18 +1583,22 @@ function findBestExistingBackupFile(preferredFileId) {
   }
 
   var matchingFiles = [];
-  try {
-    var backupFolder = findBackupFolder();
-    if (backupFolder) {
-      collectMatchingFiles(backupFolder.getFiles(), matchingFiles);
+  var primaryFolder = findFolderByName(TARGET_FOLDER_NAME);
+  if (primaryFolder) {
+    collectMatchingFiles(primaryFolder.getFiles(), matchingFiles);
+  }
+  if (matchingFiles.length === 0) {
+    var legacyFolder = findFolderByName(LEGACY_FOLDER_NAME);
+    if (legacyFolder) {
+      collectMatchingFiles(legacyFolder.getFiles(), matchingFiles);
     }
-  } catch (errFolder) {}
+  }
 
   if (matchingFiles.length === 0) {
     try {
       var searchQueries = [
-        "title contains 'PLATAFORMA TRANSPETRO' and trashed = false",
-        "title contains 'Petrobras_Enfase_Operacao_Jr' and trashed = false"
+        "title contains 'Petrobras_Enfase_Operacao_Jr' and trashed = false",
+        "title contains 'PLATAFORMA TRANSPETRO' and trashed = false"
       ];
       for (var i = 0; i < searchQueries.length; i++) {
         collectMatchingFiles(DriveApp.searchFiles(searchQueries[i]), matchingFiles);
@@ -858,38 +1623,77 @@ function findBestExistingBackupFile(preferredFileId) {
 }
 
 function doGet(e) {
-  var requestedFileId = (e && e.parameter && e.parameter.fileId) || "";
-  var useEnvelope = (e && e.parameter && e.parameter.envelope === "1");
+  var params = (e && e.parameter) || {};
+  if (!verifySecretIfConfigured(params.secret || "")) {
+    return outputResponse(e, {
+      success: false,
+      code: "UNAUTHORIZED",
+      error: "Chave de autenticação inválida no Apps Script."
+    });
+  }
+
+  var action = params.action || "read";
+  var requestedFileId = params.fileId || "";
+  var useEnvelope = (params.envelope === "1");
   var lookup = findBestExistingBackupFile(requestedFileId);
+
+  if (!lookup.file && action === "init") {
+    var folder = getOrCreateBackupFolder();
+    var createdFile = folder.createFile(TARGET_FILE_NAME, "{}", MimeType.PLAIN_TEXT);
+    writeFileRevisionMeta(createdFile, 0, params.operationId || "", params.clientId || "");
+    return outputResponse(e, {
+      __driveEnvelope: true,
+      success: true,
+      initialized: true,
+      created: true,
+      fileId: createdFile.getId(),
+      fileName: createdFile.getName(),
+      folder: folder.getName(),
+      revision: 0,
+      updated: createdFile.getLastUpdated().toISOString(),
+      payload: {}
+    });
+  }
 
   if (!lookup.file) {
     return outputResponse(e, {
+      success: false,
+      code: "FILE_NOT_FOUND",
       error: "Nenhum arquivo '" + TARGET_FILE_NAME + "' foi encontrado na pasta '" + TARGET_FOLDER_NAME + "' do Google Drive (" + EXPECTED_ACCOUNT + ")."
     });
   }
 
   var selected = lookup.file;
+  var revMeta = readFileRevisionMeta(selected);
   try {
     var content = selected.getBlob().getDataAsString("UTF-8");
-    var parsed = JSON.parse(content);
-    if (useEnvelope) {
+    var parsed = content && content.trim() ? JSON.parse(content) : {};
+    if (useEnvelope || action === "init") {
       return outputResponse(e, {
         __driveEnvelope: true,
+        success: true,
+        initialized: action === "init",
+        created: false,
         fileId: selected.getId(),
         fileName: selected.getName(),
         folder: TARGET_FOLDER_NAME,
+        revision: revMeta.revision,
+        updated: selected.getLastUpdated().toISOString(),
         payload: parsed
       });
     }
     return outputResponse(e, parsed);
   } catch (parseErr) {
     return outputResponse(e, {
+      success: false,
       error: "O arquivo '" + selected.getName() + "' foi localizado, mas seu conteúdo não é um JSON válido: " + parseErr.message
     });
   }
 }
 
 function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
   try {
     var rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : "";
     if (!rawBody) {
@@ -898,13 +1702,27 @@ function doPost(e) {
     }
 
     var bodyObj = JSON.parse(rawBody);
+    if (!verifySecretIfConfigured(bodyObj.secret || "")) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Chave de autenticação inválida no Apps Script."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
     var targetFileId = null;
     var allowCreateIfMissing = false;
+    var expectedRevision = null;
+    var operationId = bodyObj.operationId || "";
+    var clientId = bodyObj.clientId || "";
     var payloadToSave = bodyObj;
 
     if (bodyObj && bodyObj.__driveWriteRequest && bodyObj.payload) {
       targetFileId = bodyObj.targetFileId || null;
       allowCreateIfMissing = Boolean(bodyObj.allowCreateIfMissing);
+      if (typeof bodyObj.expectedRevision === "number") {
+        expectedRevision = bodyObj.expectedRevision;
+      }
       payloadToSave = bodyObj.payload;
     }
 
@@ -921,9 +1739,25 @@ function doPost(e) {
 
     var targetFile = lookup.file;
     var folderName = TARGET_FOLDER_NAME;
+    var currentRevision = 0;
 
     if (targetFile) {
-      // Substitui o conteúdo do mesmo arquivo preservando o ID original
+      var revMeta = readFileRevisionMeta(targetFile);
+      currentRevision = revMeta.revision;
+
+      if (expectedRevision !== null && currentRevision !== expectedRevision) {
+        return ContentService.createTextOutput(JSON.stringify({
+          success: false,
+          code: "REVISION_CONFLICT",
+          remoteRevision: currentRevision,
+          expectedRevision: expectedRevision,
+          fileId: targetFile.getId(),
+          fileName: targetFile.getName(),
+          folder: folderName,
+          error: "Conflito de revisão bloqueado: o Drive está na revisão " + currentRevision + ", mas este dispositivo esperava revisão " + expectedRevision + ". Restaure ou mescle antes de salvar."
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
+
       targetFile.setContent(contentToSave);
     } else {
       if (!allowCreateIfMissing) {
@@ -936,21 +1770,30 @@ function doPost(e) {
       var folder = getOrCreateBackupFolder();
       folderName = folder.getName();
       targetFile = folder.createFile(TARGET_FILE_NAME, contentToSave, MimeType.PLAIN_TEXT);
+      currentRevision = 0;
     }
+
+    var nextRevision = currentRevision + 1;
+    writeFileRevisionMeta(targetFile, nextRevision, operationId, clientId);
 
     return ContentService.createTextOutput(JSON.stringify({
       success: true,
-      message: "Arquivo '" + targetFile.getName() + "' atualizado com sucesso no Google Drive (" + EXPECTED_ACCOUNT + ")!",
+      message: "Arquivo '" + targetFile.getName() + "' atualizado no Google Drive (Revisão " + nextRevision + ")!",
       account: EXPECTED_ACCOUNT,
       folder: folderName,
       fileId: targetFile.getId(),
       fileName: targetFile.getName(),
+      revision: nextRevision,
+      operationId: operationId,
+      clientId: clientId,
       updated: targetFile.getLastUpdated().toISOString()
     })).setMimeType(ContentService.MimeType.JSON);
 
   } catch (err) {
     return ContentService.createTextOutput(JSON.stringify({ success: false, error: err.message }))
       .setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    try { lock.releaseLock(); } catch (eLock) {}
   }
 }
 

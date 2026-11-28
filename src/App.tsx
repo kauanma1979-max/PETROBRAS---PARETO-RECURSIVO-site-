@@ -16,6 +16,7 @@ import { ConfirmDialog } from './components/ui/ConfirmDialog';
 import { StudyResumePrompt } from './components/StudyResumePrompt';
 import { SYLLABUS_COUNTS } from './data/verticalSyllabusData';
 import {
+  consumeLastRemoteEnvelopeMeta,
   getDriveEndpoint,
   getDriveAutoSync,
   getDriveAutoPush,
@@ -24,10 +25,15 @@ import {
   pushBackupToGoogleDrive,
   mergeTranspetroBackupData,
   savePreSyncSafetyBackup,
+  setDriveRevision,
   setDriveSyncValidated,
   setLastDriveSyncDate
 } from './utils/driveSync';
-import { generateBackupPayload, restoreFromRawData } from './utils/backupStorage';
+import {
+  generateBackupPayload,
+  inspectBackupObject,
+  restoreFromRawData,
+} from './utils/backupStorage';
 import {
   FOCUS_STORAGE_KEYS,
   formatMinutesAsHoursMinutes,
@@ -189,16 +195,31 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const handleDriveJsonLoaded = (e: any) => {
+    const handleDriveJsonLoaded = async (e: any) => {
       try {
         const incomingData = e?.detail;
         if (!incomingData || typeof incomingData !== 'object') return;
 
+        const inspection = await inspectBackupObject(incomingData);
+        if (!inspection.canRestore || !inspection.migratedPayload) {
+          console.error('Google Drive backup failed validation:', inspection.errors);
+          return;
+        }
+
+        const remoteMeta = consumeLastRemoteEnvelopeMeta();
         savePreSyncSafetyBackup();
         const currentLocal = generateBackupPayload();
-        const merged = mergeTranspetroBackupData(currentLocal, incomingData);
-        restoreFromRawData(merged);
+        const merged = mergeTranspetroBackupData(currentLocal, inspection.migratedPayload);
+        const restoreRes = restoreFromRawData(merged);
 
+        if (!restoreRes.success) {
+          console.error('Failed to restore Google Drive data:', restoreRes.message);
+          return;
+        }
+
+        if (remoteMeta && remoteMeta.revision !== null) {
+          setDriveRevision(remoteMeta.revision);
+        }
         setDriveSyncValidated(true);
         setLastDriveSyncDate(new Date().toLocaleString('pt-BR'));
         handleDataRestored();

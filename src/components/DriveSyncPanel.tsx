@@ -23,10 +23,20 @@ import {
   Trash2,
   FolderOpen,
   DownloadCloud,
+  History,
+  Lock,
+  Play,
 } from 'lucide-react';
 import {
+  DEFAULT_SCRIPT_URL,
+  DriveRevisionConflictError,
+  checkDriveProxyStatus,
   getDriveEndpoint,
   setDriveEndpoint,
+  getDriveFileId,
+  setDriveFileId,
+  getDriveRevision,
+  getLastDriveOperation,
   getDriveAutoSync,
   setDriveAutoSync,
   getDriveAutoPush,
@@ -35,16 +45,17 @@ import {
   getLastDriveSyncDate,
   getPreSyncSafetyBackup,
   restorePreSyncSafetyBackup,
-  fetchGoogleDriveDataViaJsonp,
+  initGoogleDriveBackup,
   pushBackupToGoogleDrive,
+  restoreBackupFromGoogleDrive,
   syncBidirectionalWithGoogleDrive,
   buildDevicePairingLink,
   getGoogleAppsScriptTemplate,
   normalizeAppsScriptUrl,
-  setDriveFileId,
   GOOGLE_DRIVE_FILE_NAME,
   GOOGLE_DRIVE_ACCOUNT_EMAIL,
   GOOGLE_DRIVE_BACKUP_FOLDER,
+  type DriveOperationMeta,
 } from '../utils/driveSync';
 import {
   googleSignIn,
@@ -85,13 +96,51 @@ type PendingDriveMutation =
     }
   | null;
 
+interface ConflictState {
+  remoteRevision: number | null;
+  expectedRevision: number | null;
+  message: string;
+}
+
 export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess }) => {
-  // Official Google Drive OAuth state
+  // Apps Script Web App Sync state (primary)
+  const [showAppsScriptSection, setShowAppsScriptSection] = useState<boolean>(true);
+  const [endpoint, setEndpoint] = useState<string>(getDriveEndpoint());
+  const [autoSync, setAutoSync] = useState<boolean>(getDriveAutoSync());
+  const [autoPush, setAutoPush] = useState<boolean>(getDriveAutoPush());
+  const [isValidated, setIsValidated] = useState<boolean>(getDriveSyncValidated());
+  const [lastSync, setLastSync] = useState<string | null>(getLastDriveSyncDate());
+  const [fileId, setFileIdState] = useState<string | null>(getDriveFileId());
+  const [revision, setRevisionState] = useState<number | null>(getDriveRevision());
+  const [lastOp, setLastOp] = useState<DriveOperationMeta | null>(getLastDriveOperation());
+  const [proxyStatus, setProxyStatus] = useState<{
+    proxyAvailable: boolean;
+    secretConfigured: boolean;
+  }>({ proxyAvailable: false, secretConfigured: false });
+  const [conflictState, setConflictState] = useState<ConflictState | null>(null);
+
+  const [statusText, setStatusText] = useState<string>(
+    'Pronto para salvar ou restaurar via Google Apps Script.'
+  );
+  const [statusType, setStatusType] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [showScriptCode, setShowScriptCode] = useState<boolean>(false);
+  const [showOAuthSection, setShowOAuthSection] = useState<boolean>(false);
+  const [codeCopied, setCodeCopied] = useState<boolean>(false);
+  const [pairingCopied, setPairingCopied] = useState<boolean>(false);
+  const [shareAppUrl, setShareAppUrl] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.origin : ''
+  );
+  const [hasSafetyBackup, setHasSafetyBackup] = useState<boolean>(Boolean(getPreSyncSafetyBackup()));
+  const [urlFixedNotice, setUrlFixedNotice] = useState<boolean>(false);
+  const [showUndoConfirm, setShowUndoConfirm] = useState<boolean>(false);
+
+  // Google Drive OAuth state (optional direct account mode)
   const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [hasGoogleToken, setHasGoogleToken] = useState<boolean>(false);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [oauthStatusText, setOauthStatusText] = useState<string>(
-    'Conecte sua conta Google para sincronizar diretamente com seu Google Drive.'
+    'Conecte sua conta Google para navegar e sincronizar diretamente com seu Google Drive.'
   );
   const [oauthStatusType, setOauthStatusType] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [isOauthBusy, setIsOauthBusy] = useState<boolean>(false);
@@ -102,25 +151,14 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
   const [showDriveBrowser, setShowDriveBrowser] = useState<boolean>(false);
   const [pendingMutation, setPendingMutation] = useState<PendingDriveMutation>(null);
 
-  // Apps Script (legacy / pairing link) state
-  const [showAppsScriptSection, setShowAppsScriptSection] = useState<boolean>(false);
-  const [endpoint, setEndpoint] = useState<string>(getDriveEndpoint());
-  const [autoSync, setAutoSync] = useState<boolean>(getDriveAutoSync());
-  const [autoPush, setAutoPush] = useState<boolean>(getDriveAutoPush());
-  const [isValidated, setIsValidated] = useState<boolean>(getDriveSyncValidated());
-  const [lastSync, setLastSync] = useState<string | null>(getLastDriveSyncDate());
-  const [statusText, setStatusText] = useState<string>('Pronto para sincronizar via Apps Script');
-  const [statusType, setStatusType] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
-  const [isLoading, setIsLoading] = useState<boolean>(false);
-  const [showScriptCode, setShowScriptCode] = useState<boolean>(false);
-  const [codeCopied, setCodeCopied] = useState<boolean>(false);
-  const [pairingCopied, setPairingCopied] = useState<boolean>(false);
-  const [shareAppUrl, setShareAppUrl] = useState<string>(() =>
-    typeof window !== 'undefined' ? window.location.origin : ''
-  );
-  const [hasSafetyBackup, setHasSafetyBackup] = useState<boolean>(Boolean(getPreSyncSafetyBackup()));
-  const [urlFixedNotice, setUrlFixedNotice] = useState<boolean>(false);
-  const [showUndoConfirm, setShowUndoConfirm] = useState<boolean>(false);
+  const syncLocalMetaStates = useCallback(() => {
+    setFileIdState(getDriveFileId());
+    setRevisionState(getDriveRevision());
+    setLastOp(getLastDriveOperation());
+    setIsValidated(getDriveSyncValidated());
+    setLastSync(getLastDriveSyncDate());
+    setHasSafetyBackup(Boolean(getPreSyncSafetyBackup()));
+  }, []);
 
   const refreshDriveState = useCallback(async () => {
     setIsSearchingDrive(true);
@@ -148,16 +186,17 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
     setEndpoint(getDriveEndpoint());
     setAutoSync(getDriveAutoSync());
     setAutoPush(getDriveAutoPush());
-    setIsValidated(getDriveSyncValidated());
-    setLastSync(getLastDriveSyncDate());
-    setHasSafetyBackup(Boolean(getPreSyncSafetyBackup()));
+    syncLocalMetaStates();
+
+    checkDriveProxyStatus().then(setProxyStatus).catch(() => {});
 
     const unsub = subscribeGoogleAuth(({ user, hasToken }) => {
       setGoogleUser(user);
       setHasGoogleToken(hasToken);
+      if (hasToken) setShowOAuthSection(true);
     });
     return unsub;
-  }, []);
+  }, [syncLocalMetaStates]);
 
   useEffect(() => {
     if (hasGoogleToken) {
@@ -168,6 +207,260 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
     }
   }, [hasGoogleToken, refreshDriveState]);
 
+  // --- Apps Script Handlers ---
+  const handleEndpointChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = e.target.value;
+    setEndpoint(val);
+    setDriveEndpoint(val);
+    setDriveFileId(null);
+    setFileIdState(null);
+    setUrlFixedNotice(false);
+    setConflictState(null);
+    if (isValidated) {
+      setIsValidated(false);
+    }
+  };
+
+  const handleRestoreDefaultUrl = () => {
+    setEndpoint(DEFAULT_SCRIPT_URL);
+    setDriveEndpoint(DEFAULT_SCRIPT_URL);
+    setUrlFixedNotice(false);
+    setConflictState(null);
+    setStatusText('URL oficial do Apps Script restaurada.');
+    setStatusType('idle');
+  };
+
+  const handleFixUrl = () => {
+    const fixed = normalizeAppsScriptUrl(endpoint);
+    setEndpoint(fixed);
+    setDriveEndpoint(fixed);
+    setUrlFixedNotice(true);
+    setStatusText('URL corrigida para o formato final /exec.');
+    setStatusType('idle');
+  };
+
+  const trimmedUrl = endpoint.trim();
+  const isInvalidUrlFormat =
+    trimmedUrl.length > 0 &&
+    (trimmedUrl.includes('/edit') ||
+      trimmedUrl.includes('/dev') ||
+      (trimmedUrl.startsWith('https://script.google.com/macros/s/') && !trimmedUrl.endsWith('/exec')));
+
+  const handleAutoSyncToggle = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const checked = e.target.checked;
+    setAutoSync(checked);
+    setDriveAutoSync(checked);
+  };
+
+  const handleAutoPushToggle = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const checked = e.target.checked;
+    setAutoPush(checked);
+    setDriveAutoPush(checked);
+  };
+
+  const resolveValidTargetUrl = (): string | null => {
+    let targetUrl = (endpoint || DEFAULT_SCRIPT_URL).trim();
+    if (!targetUrl) {
+      setStatusText('Cole a URL do Google Apps Script antes de sincronizar.');
+      setStatusType('error');
+      return null;
+    }
+
+    const normalized = normalizeAppsScriptUrl(targetUrl);
+    if (normalized !== targetUrl) {
+      targetUrl = normalized;
+      setEndpoint(normalized);
+      setDriveEndpoint(normalized);
+      setUrlFixedNotice(true);
+    }
+
+    if (!targetUrl.startsWith('https://script.google.com/')) {
+      setStatusText('A URL deve iniciar com https://script.google.com/...');
+      setStatusType('error');
+      return null;
+    }
+    return targetUrl;
+  };
+
+  const executarInicializacaoDrive = async () => {
+    if (isLoading) return;
+    const targetUrl = resolveValidTargetUrl();
+    if (!targetUrl) return;
+
+    setIsLoading(true);
+    setConflictState(null);
+    setStatusType('loading');
+    setStatusText(`Inicializando "${GOOGLE_DRIVE_BACKUP_FOLDER}/${GOOGLE_DRIVE_FILE_NAME}"...`);
+
+    try {
+      const env = await initGoogleDriveBackup(targetUrl, (msg) => setStatusText(msg));
+      setStatusType('success');
+      setStatusText(
+        env.created
+          ? `Arquivo "${env.folder}/${env.fileName}" criado no Drive (Revisão ${env.revision ?? 0}).`
+          : `Arquivo "${env.folder}/${env.fileName}" localizado (Revisão ${env.revision ?? 0}).`
+      );
+      syncLocalMetaStates();
+    } catch (err: any) {
+      setStatusType('error');
+      setStatusText(err?.message || 'Falha ao inicializar arquivo no Google Drive.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const executarEnvioDrive = async () => {
+    if (isLoading) return;
+    const targetUrl = resolveValidTargetUrl();
+    if (!targetUrl) return;
+
+    setIsLoading(true);
+    setConflictState(null);
+    setStatusType('loading');
+    setStatusText('Coletando dados completos e enviando para o Google Drive...');
+
+    try {
+      const res = await pushBackupToGoogleDrive(targetUrl, (msg) => setStatusText(msg));
+      setStatusType('success');
+      setStatusText(res.message);
+      setUrlFixedNotice(false);
+      syncLocalMetaStates();
+    } catch (err: any) {
+      setStatusType('error');
+      if (err instanceof DriveRevisionConflictError || err?.code === 'REVISION_CONFLICT') {
+        setConflictState({
+          remoteRevision: err.remoteRevision ?? null,
+          expectedRevision: err.expectedRevision ?? null,
+          message: err.message,
+        });
+      }
+      setStatusText(err?.message || 'Erro ao enviar dados para o Google Drive.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const executarRestauracaoDrive = async (mode: 'restore' | 'merge' = 'restore') => {
+    if (isLoading) return;
+    const targetUrl = resolveValidTargetUrl();
+    if (!targetUrl) return;
+
+    setIsLoading(true);
+    setConflictState(null);
+    setStatusType('loading');
+    setStatusText(
+      mode === 'merge'
+        ? 'Baixando e mesclando backup remoto via restoreFromRawData...'
+        : 'Baixando e restaurando backup completo do Google Drive...'
+    );
+
+    try {
+      const res = await restoreBackupFromGoogleDrive(targetUrl, (msg) => setStatusText(msg), {
+        mode,
+      });
+      setStatusType('success');
+      setStatusText(res.message);
+      setUrlFixedNotice(false);
+      syncLocalMetaStates();
+      onSyncSuccess?.();
+    } catch (err: any) {
+      setStatusType('error');
+      setStatusText(err?.message || 'Falha ao restaurar backup do Google Drive.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const executarSincronizacaoBidirecional = async () => {
+    if (isLoading) return;
+    const targetUrl = resolveValidTargetUrl();
+    if (!targetUrl) return;
+
+    setIsLoading(true);
+    setConflictState(null);
+    setStatusType('loading');
+    setStatusText('Sincronizando (restaurando/mesclando e enviando revisão atualizada)...');
+
+    try {
+      const res = await syncBidirectionalWithGoogleDrive(targetUrl, (msg) => setStatusText(msg));
+      setStatusType('success');
+      setStatusText(
+        `Sincronizado! "${res.folder}/${res.fileName}" atualizado para Revisão ${res.revision ?? 1}.`
+      );
+      setUrlFixedNotice(false);
+      syncLocalMetaStates();
+      onSyncSuccess?.();
+    } catch (err: any) {
+      setStatusType('error');
+      if (err instanceof DriveRevisionConflictError || err?.code === 'REVISION_CONFLICT') {
+        setConflictState({
+          remoteRevision: err.remoteRevision ?? null,
+          expectedRevision: err.expectedRevision ?? null,
+          message: err.message,
+        });
+      }
+      setStatusText(err?.message || 'Falha ao sincronizar com o Google Drive.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const validPairingEndpoint =
+    trimmedUrl.startsWith('https://script.google.com/') && !isInvalidUrlFormat;
+  const pairingLink = validPairingEndpoint
+    ? buildDevicePairingLink(
+        shareAppUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
+        trimmedUrl
+      )
+    : '';
+
+  const handleCopyPairingLink = async () => {
+    if (!pairingLink) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(pairingLink);
+      }
+      setPairingCopied(true);
+      setTimeout(() => setPairingCopied(false), 3000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const confirmUndoSync = () => {
+    const res = restorePreSyncSafetyBackup();
+    setShowUndoConfirm(false);
+    if (res.success) {
+      setStatusType('success');
+      setStatusText('Sincronização desfeita! Dados locais restaurados.');
+      setOauthStatusType('success');
+      setOauthStatusText('Backup anterior à sincronização restaurado no navegador.');
+      syncLocalMetaStates();
+      onSyncSuccess?.();
+    } else {
+      setStatusType('error');
+      setStatusText(res.message);
+    }
+  };
+
+  const handleCopyScript = async () => {
+    try {
+      const script = getGoogleAppsScriptTemplate(
+        GOOGLE_DRIVE_FILE_NAME,
+        GOOGLE_DRIVE_BACKUP_FOLDER,
+        GOOGLE_DRIVE_ACCOUNT_EMAIL
+      );
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(script);
+      }
+      setCodeCopied(true);
+      setTimeout(() => setCodeCopied(false), 3000);
+    } catch {
+      // ignore
+    }
+  };
+
+  // --- OAuth Handlers ---
   const handleGoogleLogin = async () => {
     setIsLoggingIn(true);
     setOauthStatusType('loading');
@@ -192,7 +485,6 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
     setOauthStatusText('Conta Google desconectada deste navegador.');
   };
 
-  // Read-only pull & safe local merge (never modifies user's Drive)
   const handlePullFromDriveApi = async (specificFile?: DriveFileSummary) => {
     if (isOauthBusy) return;
     setIsOauthBusy(true);
@@ -201,9 +493,7 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
     try {
       const { file, mergedStatsSummary } = await pullAndMergeBackupFromDriveApi(specificFile);
       setDriveBackupFile(file);
-      setLastSync(getLastDriveSyncDate());
-      setIsValidated(true);
-      setHasSafetyBackup(Boolean(getPreSyncSafetyBackup()));
+      syncLocalMetaStates();
       setOauthStatusType('success');
       setOauthStatusText(
         `Backup "${file.name}" mesclado com sucesso (${mergedStatsSummary}).`
@@ -217,7 +507,6 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
     }
   };
 
-  // Prepares upload mutation and ALWAYS prompts user confirmation first
   const requestSaveToDriveApi = async () => {
     if (isOauthBusy) return;
     setIsOauthBusy(true);
@@ -251,7 +540,6 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
     }
   };
 
-  // Bidirectional sync: 1) safe read+merge locally, 2) explicit confirmation before writing to Drive
   const requestBidirectionalDriveApi = async () => {
     if (isOauthBusy) return;
     setIsOauthBusy(true);
@@ -262,7 +550,7 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
       setDriveBackupFile(existing);
       if (existing) {
         await pullAndMergeBackupFromDriveApi(existing);
-        setHasSafetyBackup(Boolean(getPreSyncSafetyBackup()));
+        syncLocalMetaStates();
         onSyncSuccess?.();
       }
       setOauthStatusType('idle');
@@ -315,8 +603,7 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
           allowCreateIfMissing: !mutation.existingFile,
         });
         setDriveBackupFile(saved);
-        setLastSync(getLastDriveSyncDate());
-        setIsValidated(true);
+        syncLocalMetaStates();
         setOauthStatusType('success');
         setOauthStatusText(`Arquivo "${saved.name}" atualizado no Google Drive com sucesso!`);
         await refreshDriveState();
@@ -338,572 +625,238 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
     }
   };
 
-  // --- Legacy Apps Script Handlers ---
-  const handleEndpointChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value;
-    setEndpoint(val);
-    setDriveEndpoint(val);
-    setDriveFileId(null);
-    setUrlFixedNotice(false);
-    if (isValidated) {
-      setIsValidated(false);
-    }
-  };
-
-  const handleFixUrl = () => {
-    const fixed = normalizeAppsScriptUrl(endpoint);
-    setEndpoint(fixed);
-    setDriveEndpoint(fixed);
-    setUrlFixedNotice(true);
-    setStatusText('URL corrigida para o formato final /exec.');
-    setStatusType('idle');
-  };
-
-  const trimmedUrl = endpoint.trim();
-  const isInvalidUrlFormat =
-    trimmedUrl.length > 0 &&
-    (trimmedUrl.includes('/edit') ||
-      trimmedUrl.includes('/dev') ||
-      (trimmedUrl.startsWith('https://script.google.com/macros/s/') && !trimmedUrl.endsWith('/exec')));
-
-  const handleAutoSyncToggle = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const checked = e.target.checked;
-    setAutoSync(checked);
-    setDriveAutoSync(checked);
-  };
-
-  const handleAutoPushToggle = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const checked = e.target.checked;
-    setAutoPush(checked);
-    setDriveAutoPush(checked);
-  };
-
-  const resolveValidTargetUrl = (): string | null => {
-    let targetUrl = endpoint.trim();
-    if (!targetUrl) {
-      setStatusText('Cole a URL do Google Apps Script antes de sincronizar.');
-      setStatusType('error');
-      return null;
-    }
-
-    const normalized = normalizeAppsScriptUrl(targetUrl);
-    if (normalized !== targetUrl) {
-      targetUrl = normalized;
-      setEndpoint(normalized);
-      setDriveEndpoint(normalized);
-      setUrlFixedNotice(true);
-    }
-
-    if (!targetUrl.startsWith('https://script.google.com/')) {
-      setStatusText('A URL deve iniciar com https://script.google.com/...');
-      setStatusType('error');
-      return null;
-    }
-    return targetUrl;
-  };
-
-  const executarSincronizacao = async () => {
-    if (isLoading) return;
-    const targetUrl = resolveValidTargetUrl();
-    if (!targetUrl) return;
-
-    setIsLoading(true);
-    setStatusType('loading');
-    setStatusText('Buscando dados no Google Drive...');
-
-    try {
-      await fetchGoogleDriveDataViaJsonp(targetUrl, (msg) => {
-        setStatusText(msg);
-      });
-
-      setStatusType('success');
-      setStatusText('Sincronização concluída com sucesso.');
-      setIsValidated(true);
-      setLastSync(new Date().toLocaleString('pt-BR'));
-      setHasSafetyBackup(Boolean(getPreSyncSafetyBackup()));
-      setUrlFixedNotice(false);
-      onSyncSuccess?.();
-    } catch (err: any) {
-      setStatusType('error');
-      setStatusText(err?.message || 'Falha no acesso. Confira a URL e as permissões.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const executarEnvioDrive = async () => {
-    if (isLoading) return;
-    const targetUrl = resolveValidTargetUrl();
-    if (!targetUrl) return;
-
-    setIsLoading(true);
-    setStatusType('loading');
-    setStatusText('Enviando dados locais para o Google Drive...');
-
-    try {
-      const res = await pushBackupToGoogleDrive(targetUrl, (msg) => setStatusText(msg));
-      setStatusType('success');
-      setStatusText(res.message);
-      setIsValidated(true);
-      setLastSync(new Date().toLocaleString('pt-BR'));
-      setUrlFixedNotice(false);
-    } catch (err: any) {
-      setStatusType('error');
-      setStatusText(err?.message || 'Erro ao enviar dados para o Google Drive.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const executarSincronizacaoBidirecional = async () => {
-    if (isLoading) return;
-    const targetUrl = resolveValidTargetUrl();
-    if (!targetUrl) return;
-
-    setIsLoading(true);
-    setStatusType('loading');
-    setStatusText('Sincronizando (baixando e enviando) com o Google Drive...');
-
-    try {
-      await syncBidirectionalWithGoogleDrive(targetUrl, (msg) => setStatusText(msg));
-      setStatusType('success');
-      setStatusText('Tudo sincronizado! Seus computadores e celulares estão alinhados.');
-      setIsValidated(true);
-      setLastSync(new Date().toLocaleString('pt-BR'));
-      setHasSafetyBackup(Boolean(getPreSyncSafetyBackup()));
-      setUrlFixedNotice(false);
-      onSyncSuccess?.();
-    } catch (err: any) {
-      setStatusType('error');
-      setStatusText(err?.message || 'Falha ao sincronizar com o Google Drive.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const validPairingEndpoint =
-    trimmedUrl.startsWith('https://script.google.com/') && !isInvalidUrlFormat;
-  const pairingLink = validPairingEndpoint
-    ? buildDevicePairingLink(
-        shareAppUrl || (typeof window !== 'undefined' ? window.location.origin : ''),
-        trimmedUrl
-      )
-    : '';
-
-  const handleCopyPairingLink = async () => {
-    if (!pairingLink) return;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(pairingLink);
-      }
-      setPairingCopied(true);
-      setTimeout(() => setPairingCopied(false), 3000);
-    } catch {
-      // ignore
-    }
-  };
-
-  const confirmUndoSync = () => {
-    const res = restorePreSyncSafetyBackup();
-    if (res.success) {
-      setStatusType('success');
-      setStatusText('Sincronização desfeita! Dados locais restaurados.');
-      setOauthStatusType('success');
-      setOauthStatusText('Backup anterior à sincronização restaurado no navegador.');
-      setHasSafetyBackup(false);
-      onSyncSuccess?.();
-    } else {
-      setStatusType('error');
-      setStatusText(res.message);
-    }
-  };
-
-  const handleCopyScript = async () => {
-    try {
-      const script = getGoogleAppsScriptTemplate(
-        GOOGLE_DRIVE_FILE_NAME,
-        GOOGLE_DRIVE_BACKUP_FOLDER,
-        GOOGLE_DRIVE_ACCOUNT_EMAIL
-      );
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(script);
-      }
-      setCodeCopied(true);
-      setTimeout(() => setCodeCopied(false), 3000);
-    } catch {
-      // ignore
-    }
-  };
-
   return (
     <div className="space-y-4">
-      {/* PRIMARY: Native Google Drive OAuth Integration */}
-      <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#E6F4EC] text-[#008542] border border-[#008542]/25 flex items-center justify-center shrink-0">
-              <Cloud className="w-5 h-5" aria-hidden="true" />
-            </div>
-            <div>
-              <h4 className="text-sm sm:text-base font-display font-bold text-slate-900">
-                Google Drive Direto ({GOOGLE_DRIVE_ACCOUNT_EMAIL})
-              </h4>
-              <p className="text-xs text-slate-600 mt-0.5 flex flex-wrap items-center gap-1.5">
-                <span>Pasta/arquivo:</span>
-                <code className="font-mono font-semibold text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded">
-                  {GOOGLE_DRIVE_BACKUP_FOLDER}/{GOOGLE_DRIVE_FILE_NAME}
-                </code>
-              </p>
-            </div>
-          </div>
-
-          {lastSync && (
-            <div className="text-right">
-              <div className="text-[11px] text-slate-500">Última sincronização</div>
-              <div className="text-xs font-mono tabular-nums font-semibold text-slate-800">{lastSync}</div>
-            </div>
-          )}
-        </div>
-
-        {/* Auth Gate: Sign in with Google when not authenticated or token unavailable */}
-        {!hasGoogleToken ? (
-          <div className="bg-[#F6F8F7] border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="text-sm font-bold text-slate-900">
-                {googleUser
-                  ? `Revalidar acesso ao Google Drive (${googleUser.email})`
-                  : 'Conecte sua conta Google em 1 clique'}
-              </div>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Entre com sua conta Google para salvar, mesclar e acessar seu progresso e materiais diretamente do Google Drive em qualquer computador ou celular.
-              </p>
-            </div>
-            <div className="shrink-0">
-              <GoogleSignInButton onClick={handleGoogleLogin} isLoading={isLoggingIn} />
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {/* Signed-in user bar */}
-            <div className="bg-[#E6F4EC]/70 border border-[#008542]/25 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                {googleUser?.photoURL ? (
-                  <img
-                    src={googleUser.photoURL}
-                    alt={googleUser.displayName || 'Conta Google'}
-                    className="w-8 h-8 rounded-full border border-[#008542]/30 shrink-0"
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  <div className="w-8 h-8 rounded-full bg-[#008542] text-white text-xs font-bold flex items-center justify-center shrink-0">
-                    {(googleUser?.email || 'G')[0].toUpperCase()}
-                  </div>
-                )}
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-[#071F14] truncate">
-                    {googleUser?.displayName || 'Conta Google conectada'}
-                  </div>
-                  <div className="text-[11px] text-[#006837] font-mono truncate">
-                    {googleUser?.email}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={refreshDriveState}
-                  isLoading={isSearchingDrive}
-                  leftIcon={!isSearchingDrive ? <RefreshCw className="w-3.5 h-3.5" /> : undefined}
-                >
-                  Atualizar lista
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleGoogleLogout}
-                  leftIcon={<LogOut className="w-3.5 h-3.5 text-slate-600" />}
-                >
-                  Sair
-                </Button>
-              </div>
-            </div>
-
-            {/* Backup File Status */}
-            <div className="bg-[#F6F8F7] border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-              {driveBackupFile ? (
-                <>
-                  <div className="flex items-center gap-2 text-slate-800">
-                    <CheckCircle2 className="w-4 h-4 text-[#008542] shrink-0" aria-hidden="true" />
-                    <span>
-                      Backup encontrado no Drive: <strong>{driveBackupFile.name}</strong>
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-3 text-[11px] text-slate-600 font-mono">
-                    {driveBackupFile.modifiedTime && (
-                      <span>
-                        Modificado em {new Date(driveBackupFile.modifiedTime).toLocaleString('pt-BR')}
-                      </span>
-                    )}
-                    {driveBackupFile.webViewLink && (
-                      <a
-                        href={driveBackupFile.webViewLink}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-[#006837] font-sans font-semibold hover:underline inline-flex items-center gap-1"
-                      >
-                        Abrir <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                      </a>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <div className="flex items-center gap-2 text-slate-600">
-                  <FileText className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
-                  <span>
-                    Arquivo <strong>{GOOGLE_DRIVE_FILE_NAME}</strong> ainda não foi criado neste Google Drive.
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {/* Primary Sync Actions */}
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={requestBidirectionalDriveApi}
-                disabled={isOauthBusy}
-                className="h-10 px-4 rounded-xl bg-[#071F14] hover:bg-[#0D3321] disabled:bg-slate-400 text-[#FDB913] font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-              >
-                <ArrowLeftRight className="w-4 h-4" aria-hidden="true" />
-                <span>Sincronizar Tudo (Mesclar + Enviar)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={requestSaveToDriveApi}
-                disabled={isOauthBusy}
-                className="h-10 px-3.5 rounded-xl bg-[#008542] hover:bg-[#006837] disabled:bg-slate-400 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-              >
-                <UploadCloud className="w-4 h-4" aria-hidden="true" />
-                <span>Salvar no Google Drive</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handlePullFromDriveApi()}
-                disabled={isOauthBusy || !driveBackupFile}
-                className="h-10 px-3.5 rounded-xl bg-white hover:bg-[#F6F8F7] disabled:bg-slate-100 disabled:text-slate-400 text-slate-800 border border-slate-300 font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-              >
-                <DownloadCloud className="w-4 h-4" aria-hidden="true" />
-                <span>Baixar e Mesclar do Drive</span>
-              </button>
-            </div>
-
-            {/* Drive File Explorer Toggle */}
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setShowDriveBrowser(!showDriveBrowser)}
-                className="w-full px-4 py-2.5 bg-[#F6F8F7] hover:bg-[#EFF4F1] flex items-center justify-between text-xs font-semibold text-slate-800 transition-colors cursor-pointer"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <FolderOpen className="w-4 h-4 text-[#008542]" aria-hidden="true" />
-                  Meus Arquivos no Google Drive ({driveFiles.length})
-                </span>
-                {showDriveBrowser ? (
-                  <ChevronUp className="w-4 h-4" aria-hidden="true" />
-                ) : (
-                  <ChevronDown className="w-4 h-4" aria-hidden="true" />
-                )}
-              </button>
-
-              {showDriveBrowser && (
-                <div className="p-3.5 bg-white border-t border-slate-200 space-y-3">
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      refreshDriveState();
-                    }}
-                    className="flex gap-2"
-                  >
-                    <div className="relative flex-1">
-                      <Search
-                        className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
-                        aria-hidden="true"
-                      />
-                      <input
-                        type="text"
-                        value={driveSearchQuery}
-                        onChange={(e) => setDriveSearchQuery(e.target.value)}
-                        placeholder="Buscar arquivo ou apostila no seu Google Drive..."
-                        className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-slate-200 bg-[#F6F8F7] focus:bg-white focus:border-[#008542] focus:outline-hidden"
-                      />
-                    </div>
-                    <Button type="submit" variant="outline" size="sm" isLoading={isSearchingDrive}>
-                      Buscar
-                    </Button>
-                  </form>
-
-                  {driveFiles.length === 0 ? (
-                    <div className="text-xs text-slate-500 py-3 text-center">
-                      Nenhum arquivo encontrado com esse filtro.
-                    </div>
-                  ) : (
-                    <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
-                      {driveFiles.map((file) => {
-                        const isJson =
-                          file.name.toLowerCase().endsWith('.json') ||
-                          file.mimeType === 'application/json';
-                        return (
-                          <div
-                            key={file.id}
-                            className="py-2 flex items-center justify-between gap-2 text-xs"
-                          >
-                            <div className="min-w-0">
-                              <div className="font-semibold text-slate-800 truncate">{file.name}</div>
-                              <div className="text-[11px] text-slate-500 font-mono">
-                                {file.modifiedTime
-                                  ? new Date(file.modifiedTime).toLocaleString('pt-BR')
-                                  : file.mimeType}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {isJson && (
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={() => handlePullFromDriveApi(file)}
-                                  disabled={isOauthBusy}
-                                >
-                                  Mesclar JSON
-                                </Button>
-                              )}
-                              {file.webViewLink && (
-                                <a
-                                  href={file.webViewLink}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="h-8 px-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-xs inline-flex items-center gap-1"
-                                >
-                                  Abrir <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                                </a>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => requestTrashDriveFile(file)}
-                                disabled={isOauthBusy}
-                                title={`Mover ${file.name} para lixeira`}
-                                aria-label={`Mover ${file.name} para lixeira`}
-                                className="h-8 w-8 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* OAuth Status Banner + Undo Safety Backup */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div
-            role="status"
-            className={`text-xs font-medium ${
-              oauthStatusType === 'error'
-                ? 'text-rose-600'
-                : oauthStatusType === 'success'
-                ? 'text-[#006837]'
-                : 'text-slate-600'
-            }`}
-          >
-            {oauthStatusText}
-          </div>
-
-          {hasSafetyBackup && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setShowUndoConfirm(true)}
-              leftIcon={<RotateCcw className="w-3.5 h-3.5 text-rose-600" />}
-              className="text-rose-700 border-rose-200 hover:bg-rose-50"
-            >
-              Desfazer Sincronização
-            </Button>
-          )}
-        </div>
-
-        {/* Anti-loss Rule */}
-        <div className="bg-[#E6F4EC]/80 border border-[#008542]/25 rounded-xl p-3.5 text-xs text-[#071F14] leading-relaxed flex items-start gap-2.5">
-          <ShieldCheck className="w-4 h-4 text-[#008542] shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <strong>Sincronização Segura (Anti-Perda):</strong> O aplicativo une o progresso local com o do Google Drive sem apagar seus registros, e solicita confirmação explícita antes de criar, sobrescrever ou remover arquivos na nuvem.
-          </div>
-        </div>
-      </div>
-
-      {/* SECONDARY COLLAPSIBLE: Legacy Google Apps Script Mode + Pairing Link */}
+      {/* PRIMARY: Google Apps Script Sync (BACKUP_PETROBRAS / Petrobras_Enfase_Operacao_Jr.json) */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
         <button
           type="button"
           onClick={() => setShowAppsScriptSection(!showAppsScriptSection)}
           aria-expanded={showAppsScriptSection}
-          className="w-full px-5 py-3.5 flex items-center justify-between text-xs font-bold text-slate-700 hover:bg-[#F6F8F7] transition-colors cursor-pointer"
+          className="w-full px-5 py-4 flex items-center justify-between text-left hover:bg-[#F6F8F7] transition-colors cursor-pointer border-b border-slate-100"
         >
-          <span className="inline-flex items-center gap-2 text-left">
-            <Code className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
-            <span>
-              Sincronização via Google Apps Script ({GOOGLE_DRIVE_ACCOUNT_EMAIL} · pasta{' '}
-              <code className="font-mono">{GOOGLE_DRIVE_BACKUP_FOLDER}</code>)
-            </span>
-          </span>
-          {showAppsScriptSection ? (
-            <ChevronUp className="w-4 h-4 shrink-0" aria-hidden="true" />
-          ) : (
-            <ChevronDown className="w-4 h-4 shrink-0" aria-hidden="true" />
-          )}
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[#071F14] text-[#FDB913] flex items-center justify-center shrink-0">
+              <Cloud className="w-5 h-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0">
+              <h4 className="text-sm sm:text-base font-display font-bold text-slate-900 truncate">
+                Google Drive — {GOOGLE_DRIVE_BACKUP_FOLDER}
+              </h4>
+              <p className="text-xs text-slate-600 mt-0.5 flex flex-wrap items-center gap-1.5">
+                <code className="font-mono font-semibold text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded">
+                  {GOOGLE_DRIVE_FILE_NAME}
+                </code>
+                <span>·</span>
+                <span className="font-mono text-[11px]">{GOOGLE_DRIVE_ACCOUNT_EMAIL}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="hidden sm:flex items-center gap-1.5 text-xs font-mono font-bold px-2.5 py-1 rounded-lg bg-[#E6F4EC] text-[#071F14] border border-[#008542]/25">
+              <History className="w-3.5 h-3.5 text-[#008542]" aria-hidden="true" />
+              <span>{revision !== null ? `Rev. ${revision}` : 'Sem revisão'}</span>
+            </div>
+            {showAppsScriptSection ? (
+              <ChevronUp className="w-4 h-4 text-slate-500" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-500" aria-hidden="true" />
+            )}
+          </div>
         </button>
 
         {showAppsScriptSection && (
-          <div className="p-5 pt-3 border-t border-slate-100 space-y-4">
-            <div className="bg-[#E6F4EC]/70 border border-[#008542]/25 rounded-xl px-3.5 py-2.5 text-xs text-[#071F14] flex flex-wrap items-center justify-between gap-2">
-              <span>
-                <strong>Conta do Script:</strong>{' '}
-                <code className="font-mono font-semibold">{GOOGLE_DRIVE_ACCOUNT_EMAIL}</code>
-              </span>
-              <span>
-                <strong>Destino no Drive:</strong>{' '}
-                <code className="font-mono font-semibold">
+          <div className="p-5 space-y-4">
+            {/* Target Identity & Revision Metadata Bar */}
+            <div className="bg-[#F6F8F7] border border-slate-200 rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <div className="text-[11px] text-slate-500 font-medium">Arquivo único</div>
+                <div className="font-mono font-bold text-slate-900 truncate mt-0.5">
                   {GOOGLE_DRIVE_BACKUP_FOLDER}/{GOOGLE_DRIVE_FILE_NAME}
-                </code>
-              </span>
+                </div>
+                {fileId && (
+                  <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                    ID: {fileId}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="text-[11px] text-slate-500 font-medium">Controle de revisão</div>
+                <div className="font-mono font-bold text-[#006837] mt-0.5">
+                  {revision !== null ? `Revisão ${revision}` : 'Aguardando 1º salvamento'}
+                </div>
+                {lastOp && (
+                  <div className="text-[11px] text-slate-500 font-mono truncate mt-0.5">
+                    Op: {lastOp.action.toUpperCase()} · {lastOp.operationId}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="text-[11px] text-slate-500 font-medium">Última operação</div>
+                <div className="font-mono font-semibold text-slate-800 mt-0.5">
+                  {lastSync || 'Nunca sincronizado'}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5 inline-flex items-center gap-1">
+                  <Lock className="w-3 h-3 text-[#008542]" aria-hidden="true" />
+                  <span>
+                    {proxyStatus.proxyAvailable
+                      ? proxyStatus.secretConfigured
+                        ? 'Proxy servidor ativo (segredo protegido)'
+                        : 'Proxy servidor ativo'
+                      : 'Conexão direta Apps Script'}
+                  </span>
+                </div>
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
+
+            {/* Primary Save / Restore / Init Actions */}
+            <div id="drive-sync" className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={executarEnvioDrive}
+                  disabled={isLoading}
+                  className="h-10 px-4 rounded-xl bg-[#008542] hover:bg-[#006837] disabled:bg-slate-400 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                >
+                  <UploadCloud className="w-4 h-4" aria-hidden="true" />
+                  <span>Salvar no Drive</span>
+                </button>
+
+                <button
+                  id="drive-sync-btn"
+                  type="button"
+                  onClick={() => executarRestauracaoDrive('restore')}
+                  disabled={isLoading}
+                  className="h-10 px-4 rounded-xl bg-[#071F14] hover:bg-[#0D3321] disabled:bg-slate-400 text-[#FDB913] font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                >
+                  {isLoading ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <DownloadCloud className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  <span>Restaurar do Drive</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={executarInicializacaoDrive}
+                  disabled={isLoading}
+                  className="h-10 px-3.5 rounded-xl bg-white hover:bg-[#F6F8F7] disabled:bg-slate-100 text-slate-800 border border-slate-300 font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                >
+                  <Play className="w-3.5 h-3.5 text-[#008542]" aria-hidden="true" />
+                  <span>Inicializar / Verificar</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={executarSincronizacaoBidirecional}
+                  disabled={isLoading}
+                  className="h-10 px-3.5 rounded-xl bg-white hover:bg-[#F6F8F7] disabled:bg-slate-100 text-slate-800 border border-slate-300 font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-[#008542]" aria-hidden="true" />
+                  <span>Mesclar e Enviar</span>
+                </button>
+              </div>
+
+              {/* Revision Conflict Alert */}
+              {conflictState && (
+                <div className="bg-rose-50 border border-rose-200 rounded-xl p-3.5 text-xs text-rose-950 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <div>
+                      <div className="font-bold">
+                        Salvamento bloqueado por conflito de revisão
+                      </div>
+                      <p className="mt-0.5 text-rose-900 leading-relaxed">
+                        {conflictState.message}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2 pl-6">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={isLoading}
+                      onClick={() => executarRestauracaoDrive('merge')}
+                    >
+                      Mesclar com Drive (Rev. {conflictState.remoteRevision ?? 'remota'})
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={isLoading}
+                      onClick={() => executarRestauracaoDrive('restore')}
+                    >
+                      Restaurar exatamente do Drive
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* Status Banner + Safety Rollback */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  id="drive-sync-status"
+                  role="status"
+                  className={`text-xs font-medium ${
+                    statusType === 'error'
+                      ? 'text-rose-600'
+                      : statusType === 'success'
+                      ? 'text-[#006837]'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  {statusText}
+                </div>
+
+                {hasSafetyBackup && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setShowUndoConfirm(true)}
+                    leftIcon={<RotateCcw className="w-3.5 h-3.5 text-rose-600" />}
+                    className="text-rose-700 border-rose-200 hover:bg-rose-50"
+                  >
+                    Desfazer Sincronização
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {/* Apps Script URL Config */}
+            <div className="space-y-1.5 pt-2 border-t border-slate-100">
+              <div className="flex items-center justify-between gap-2">
                 <label htmlFor="drive-endpoint-input" className="text-xs font-bold text-slate-700">
                   URL do Web App (Google Apps Script /exec)
                 </label>
-                {isValidated ? (
-                  <span className="text-[11px] text-[#006837] font-semibold inline-flex items-center gap-1">
-                    <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" /> Validada
-                  </span>
-                ) : (
-                  <span className="text-[11px] text-slate-500">Deve terminar em /exec</span>
-                )}
+                <div className="flex items-center gap-2">
+                  {endpoint !== DEFAULT_SCRIPT_URL && (
+                    <button
+                      type="button"
+                      onClick={handleRestoreDefaultUrl}
+                      className="text-[11px] font-semibold text-[#006837] hover:underline cursor-pointer"
+                    >
+                      Restaurar URL padrão
+                    </button>
+                  )}
+                  {isValidated ? (
+                    <span className="text-[11px] text-[#006837] font-semibold inline-flex items-center gap-1">
+                      <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" /> Validada
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-slate-500">Endpoint /exec</span>
+                  )}
+                </div>
               </div>
               <input
                 id="drive-endpoint-input"
                 type="url"
                 value={endpoint}
                 onChange={handleEndpointChange}
-                placeholder="https://script.google.com/macros/s/.../exec"
+                placeholder={DEFAULT_SCRIPT_URL}
                 className={`w-full text-xs font-mono px-3.5 py-2.5 rounded-xl border bg-[#F6F8F7] focus:bg-white focus:outline-hidden transition-colors ${
                   isInvalidUrlFormat
                     ? 'border-orange-400 focus:border-orange-500 text-orange-950'
@@ -935,55 +888,7 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
               )}
             </div>
 
-            <div id="drive-sync" className="space-y-2.5 py-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={executarSincronizacaoBidirecional}
-                  disabled={isLoading}
-                  className="h-9 px-3.5 rounded-xl bg-[#071F14] hover:bg-[#0D3321] disabled:bg-slate-400 text-[#FDB913] font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-                >
-                  <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Sincronizar Tudo</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={executarEnvioDrive}
-                  disabled={isLoading}
-                  className="h-9 px-3 rounded-xl bg-[#008542] hover:bg-[#006837] disabled:bg-slate-400 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-                >
-                  <UploadCloud className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Salvar via Script</span>
-                </button>
-
-                <button
-                  id="drive-sync-btn"
-                  type="button"
-                  onClick={executarSincronizacao}
-                  disabled={isLoading}
-                  className="h-9 px-3 rounded-xl bg-white hover:bg-[#F6F8F7] disabled:bg-slate-100 text-slate-800 border border-slate-300 font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-                >
-                  {isLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
-                  <span>Atualizar via Script</span>
-                </button>
-              </div>
-
-              <div
-                id="drive-sync-status"
-                role="status"
-                className={`text-xs font-medium ${
-                  statusType === 'error'
-                    ? 'text-rose-600'
-                    : statusType === 'success'
-                    ? 'text-[#006837]'
-                    : 'text-slate-600'
-                }`}
-              >
-                {statusText}
-              </div>
-            </div>
-
+            {/* Auto-sync toggles */}
             <div className="space-y-2 pt-2 border-t border-slate-100 text-xs">
               <label
                 className={`flex items-center gap-2 select-none font-medium ${
@@ -999,7 +904,7 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
                   disabled={!isValidated}
                   className="w-4 h-4 rounded-sm accent-[#008542] cursor-pointer disabled:cursor-not-allowed"
                 />
-                <span>Baixar dados automaticamente ao abrir em cada aparelho</span>
+                <span>Baixar e mesclar automaticamente ao abrir em cada aparelho</span>
               </label>
 
               <label
@@ -1028,10 +933,10 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
                 </div>
                 <div>
                   <h5 className="text-xs sm:text-sm font-bold text-slate-900">
-                    Link Conectado (Apps Script)
+                    Link para Outro Computador / Celular
                   </h5>
                   <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    Gere um link com sua URL do Apps Script embutida para abrir no celular ou em outro computador.
+                    Abra o app em outro dispositivo e clique em <strong>Restaurar do Drive</strong> para recuperar o progresso da mesma revisão.
                   </p>
                 </div>
               </div>
@@ -1062,7 +967,7 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
               </div>
             </div>
 
-            {/* Accordion: Apps Script Instructions */}
+            {/* Accordion: Código.gs */}
             <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
               <button
                 type="button"
@@ -1070,7 +975,10 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
                 aria-expanded={showScriptCode}
                 className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-slate-800 hover:bg-[#F6F8F7] transition-colors cursor-pointer"
               >
-                <span>Ver Código.gs do Google Apps Script</span>
+                <span className="inline-flex items-center gap-2">
+                  <Code className="w-4 h-4 text-[#008542]" aria-hidden="true" />
+                  <span>Ver Código.gs do Google Apps Script (com controle de revisão)</span>
+                </span>
                 {showScriptCode ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
               </button>
 
@@ -1107,7 +1015,290 @@ export const DriveSyncPanel: React.FC<DriveSyncPanelProps> = ({ onSyncSuccess })
         )}
       </div>
 
-      {/* Mandatory User Confirmation before mutating/overwriting/deleting Google Drive files */}
+      {/* SECONDARY COLLAPSIBLE: Direct Google Drive OAuth Integration */}
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setShowOAuthSection(!showOAuthSection)}
+          aria-expanded={showOAuthSection}
+          className="w-full px-5 py-3.5 flex items-center justify-between text-xs font-bold text-slate-700 hover:bg-[#F6F8F7] transition-colors cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-2 text-left">
+            <ShieldCheck className="w-4 h-4 text-[#008542] shrink-0" aria-hidden="true" />
+            <span>
+              Google Drive Direto via Login Google (OAuth · {GOOGLE_DRIVE_BACKUP_FOLDER}/{GOOGLE_DRIVE_FILE_NAME})
+            </span>
+          </span>
+          {showOAuthSection ? (
+            <ChevronUp className="w-4 h-4 shrink-0" aria-hidden="true" />
+          ) : (
+            <ChevronDown className="w-4 h-4 shrink-0" aria-hidden="true" />
+          )}
+        </button>
+
+        {showOAuthSection && (
+          <div className="p-5 pt-4 border-t border-slate-100 space-y-4">
+            {!hasGoogleToken ? (
+              <div className="bg-[#F6F8F7] border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-sm font-bold text-slate-900">
+                    {googleUser
+                      ? `Revalidar acesso ao Google Drive (${googleUser.email})`
+                      : 'Conecte sua conta Google em 1 clique'}
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Entre com sua conta Google para navegar arquivos, salvar e mesclar diretamente via API oficial do Google Drive.
+                  </p>
+                </div>
+                <div className="shrink-0">
+                  <GoogleSignInButton onClick={handleGoogleLogin} isLoading={isLoggingIn} />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="bg-[#E6F4EC]/70 border border-[#008542]/25 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {googleUser?.photoURL ? (
+                      <img
+                        src={googleUser.photoURL}
+                        alt={googleUser.displayName || 'Conta Google'}
+                        className="w-8 h-8 rounded-full border border-[#008542]/30 shrink-0"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <div className="w-8 h-8 rounded-full bg-[#008542] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                        {(googleUser?.email || 'G')[0].toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#071F14] truncate">
+                        {googleUser?.displayName || 'Conta Google conectada'}
+                      </div>
+                      <div className="text-[11px] text-[#006837] font-mono truncate">
+                        {googleUser?.email}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={refreshDriveState}
+                      isLoading={isSearchingDrive}
+                      leftIcon={!isSearchingDrive ? <RefreshCw className="w-3.5 h-3.5" /> : undefined}
+                    >
+                      Atualizar lista
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleGoogleLogout}
+                      leftIcon={<LogOut className="w-3.5 h-3.5 text-slate-600" />}
+                    >
+                      Sair
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="bg-[#F6F8F7] border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  {driveBackupFile ? (
+                    <>
+                      <div className="flex items-center gap-2 text-slate-800">
+                        <CheckCircle2 className="w-4 h-4 text-[#008542] shrink-0" aria-hidden="true" />
+                        <span>
+                          Backup encontrado no Drive: <strong>{driveBackupFile.name}</strong>
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 text-[11px] text-slate-600 font-mono">
+                        {driveBackupFile.modifiedTime && (
+                          <span>
+                            Modificado em {new Date(driveBackupFile.modifiedTime).toLocaleString('pt-BR')}
+                          </span>
+                        )}
+                        {driveBackupFile.webViewLink && (
+                          <a
+                            href={driveBackupFile.webViewLink}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[#006837] font-sans font-semibold hover:underline inline-flex items-center gap-1"
+                          >
+                            Abrir <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                          </a>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex items-center gap-2 text-slate-600">
+                      <FileText className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+                      <span>
+                        Arquivo <strong>{GOOGLE_DRIVE_FILE_NAME}</strong> ainda não foi criado neste Google Drive.
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={requestBidirectionalDriveApi}
+                    disabled={isOauthBusy}
+                    className="h-10 px-4 rounded-xl bg-[#071F14] hover:bg-[#0D3321] disabled:bg-slate-400 text-[#FDB913] font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                  >
+                    <ArrowLeftRight className="w-4 h-4" aria-hidden="true" />
+                    <span>Sincronizar Tudo (Mesclar + Enviar)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={requestSaveToDriveApi}
+                    disabled={isOauthBusy}
+                    className="h-10 px-3.5 rounded-xl bg-[#008542] hover:bg-[#006837] disabled:bg-slate-400 text-white font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                  >
+                    <UploadCloud className="w-4 h-4" aria-hidden="true" />
+                    <span>Salvar no Google Drive</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handlePullFromDriveApi()}
+                    disabled={isOauthBusy || !driveBackupFile}
+                    className="h-10 px-3.5 rounded-xl bg-white hover:bg-[#F6F8F7] disabled:bg-slate-100 disabled:text-slate-400 text-slate-800 border border-slate-300 font-semibold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                  >
+                    <DownloadCloud className="w-4 h-4" aria-hidden="true" />
+                    <span>Baixar e Mesclar do Drive</span>
+                  </button>
+                </div>
+
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowDriveBrowser(!showDriveBrowser)}
+                    className="w-full px-4 py-2.5 bg-[#F6F8F7] hover:bg-[#EFF4F1] flex items-center justify-between text-xs font-semibold text-slate-800 transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <FolderOpen className="w-4 h-4 text-[#008542]" aria-hidden="true" />
+                      Meus Arquivos no Google Drive ({driveFiles.length})
+                    </span>
+                    {showDriveBrowser ? (
+                      <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {showDriveBrowser && (
+                    <div className="p-3.5 bg-white border-t border-slate-200 space-y-3">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          refreshDriveState();
+                        }}
+                        className="flex gap-2"
+                      >
+                        <div className="relative flex-1">
+                          <Search
+                            className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+                            aria-hidden="true"
+                          />
+                          <input
+                            type="text"
+                            value={driveSearchQuery}
+                            onChange={(e) => setDriveSearchQuery(e.target.value)}
+                            placeholder="Buscar arquivo ou apostila no seu Google Drive..."
+                            className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-slate-200 bg-[#F6F8F7] focus:bg-white focus:border-[#008542] focus:outline-hidden"
+                          />
+                        </div>
+                        <Button type="submit" variant="outline" size="sm" isLoading={isSearchingDrive}>
+                          Buscar
+                        </Button>
+                      </form>
+
+                      {driveFiles.length === 0 ? (
+                        <div className="text-xs text-slate-500 py-3 text-center">
+                          Nenhum arquivo encontrado com esse filtro.
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                          {driveFiles.map((file) => {
+                            const isJson =
+                              file.name.toLowerCase().endsWith('.json') ||
+                              file.mimeType === 'application/json';
+                            return (
+                              <div
+                                key={file.id}
+                                className="py-2 flex items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-slate-800 truncate">{file.name}</div>
+                                  <div className="text-[11px] text-slate-500 font-mono">
+                                    {file.modifiedTime
+                                      ? new Date(file.modifiedTime).toLocaleString('pt-BR')
+                                      : file.mimeType}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {isJson && (
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={() => handlePullFromDriveApi(file)}
+                                      disabled={isOauthBusy}
+                                    >
+                                      Mesclar JSON
+                                    </Button>
+                                  )}
+                                  {file.webViewLink && (
+                                    <a
+                                      href={file.webViewLink}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="h-8 px-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-xs inline-flex items-center gap-1"
+                                    >
+                                      Abrir <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => requestTrashDriveFile(file)}
+                                    disabled={isOauthBusy}
+                                    title={`Mover ${file.name} para lixeira`}
+                                    aria-label={`Mover ${file.name} para lixeira`}
+                                    className="h-8 w-8 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div
+                role="status"
+                className={`text-xs font-medium ${
+                  oauthStatusType === 'error'
+                    ? 'text-rose-600'
+                    : oauthStatusType === 'success'
+                    ? 'text-[#006837]'
+                    : 'text-slate-600'
+                }`}
+              >
+                {oauthStatusText}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Mandatory User Confirmation before mutating/overwriting/deleting Google Drive files via OAuth */}
       <ConfirmDialog
         isOpen={pendingMutation !== null}
         title={pendingMutation?.title || ''}

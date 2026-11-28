@@ -50,6 +50,11 @@ export const EXCLUDED_STORAGE_KEYS = new Set<string>([
   'google_drive_sync_validated_v1',
   'google_drive_last_sync_date_v1',
   'google_drive_sync_file_id_v1',
+  'google_drive_sync_revision_v1',
+  'google_drive_sync_device_id_v1',
+  'google_drive_sync_last_operation_v1',
+  'google_drive_sync_file_name_v1',
+  'google_drive_sync_folder_name_v1',
   UNKNOWN_FIELDS_STORAGE_KEY,
 ]);
 

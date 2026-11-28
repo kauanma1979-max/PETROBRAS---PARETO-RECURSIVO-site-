@@ -9,6 +9,8 @@ import {
   GOOGLE_DRIVE_BACKUP_FOLDER,
   GOOGLE_DRIVE_DEFAULT_FILE_PREFIX,
   GOOGLE_DRIVE_FILE_NAME,
+  GOOGLE_DRIVE_LEGACY_BACKUP_FOLDER,
+  GOOGLE_DRIVE_LEGACY_FILE_NAME,
   mergeTranspetroBackupData,
   savePreSyncSafetyBackup,
   setDriveFileId,
@@ -96,8 +98,12 @@ async function findBackupFolderId(): Promise<string | null> {
     : [];
 
   const targetLower = GOOGLE_DRIVE_BACKUP_FOLDER.toLowerCase();
-  const match = folders.find((f) => f.name.trim().toLowerCase() === targetLower);
-  return match?.id || null;
+  const primaryMatch = folders.find((f) => f.name.trim().toLowerCase() === targetLower);
+  if (primaryMatch?.id) return primaryMatch.id;
+
+  const legacyLower = GOOGLE_DRIVE_LEGACY_BACKUP_FOLDER.toLowerCase();
+  const legacyMatch = folders.find((f) => f.name.trim().toLowerCase() === legacyLower);
+  return legacyMatch?.id || null;
 }
 
 async function getOrCreateBackupFolderId(): Promise<string> {
@@ -128,14 +134,19 @@ function pickBestBackupFile(files: DriveFileSummary[]): DriveFileSummary | null 
   if (primaryExact) return primaryExact;
 
   const primaryPrefix = files.find((f) =>
-    f.name.trim().toLowerCase().startsWith(GOOGLE_DRIVE_DEFAULT_FILE_PREFIX.toLowerCase())
+    f.name.trim().toLowerCase().startsWith(GOOGLE_DRIVE_ALT_FILE_PREFIX.toLowerCase())
   );
   if (primaryPrefix) return primaryPrefix;
 
-  const legacyMatch = files.find((f) =>
-    f.name.trim().toLowerCase().startsWith(GOOGLE_DRIVE_ALT_FILE_PREFIX.toLowerCase())
+  const legacyExact = files.find(
+    (f) => f.name.trim().toLowerCase() === GOOGLE_DRIVE_LEGACY_FILE_NAME.toLowerCase()
   );
-  return legacyMatch || files[0];
+  if (legacyExact) return legacyExact;
+
+  const legacyPrefix = files.find((f) =>
+    f.name.trim().toLowerCase().startsWith(GOOGLE_DRIVE_DEFAULT_FILE_PREFIX.toLowerCase())
+  );
+  return legacyPrefix || files[0];
 }
 
 export async function getDriveFileById(fileId: string): Promise<DriveFileSummary | null> {
@@ -161,7 +172,7 @@ export async function findAppBackupFileInDrive(): Promise<DriveFileSummary | nul
   }
 
   const folderId = await findBackupFolderId();
-  const nameFilter = `(name = '${GOOGLE_DRIVE_FILE_NAME}' or name contains '${GOOGLE_DRIVE_DEFAULT_FILE_PREFIX}' or name contains '${GOOGLE_DRIVE_ALT_FILE_PREFIX}')`;
+  const nameFilter = `(name = '${GOOGLE_DRIVE_FILE_NAME}' or name contains '${GOOGLE_DRIVE_ALT_FILE_PREFIX}' or name = '${GOOGLE_DRIVE_LEGACY_FILE_NAME}' or name contains '${GOOGLE_DRIVE_DEFAULT_FILE_PREFIX}')`;
 
   // 1. Priorizar arquivos dentro da pasta "backups"
   if (folderId) {
