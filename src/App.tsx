@@ -87,7 +87,6 @@ export default function App() {
   const [isCalculatorOpen, setIsCalculatorOpen] = useState<boolean>(false);
   const [calculatorFormula, setCalculatorFormula] = useState<string | undefined>(undefined);
   const [isBackupModalOpen, setIsBackupModalOpen] = useState<boolean>(false);
-  const [backupModalTab, setBackupModalTab] = useState<'file' | 'code'>('file');
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState<boolean>(false);
 
   const handleSelectCalendarDate = (dateKey: string) => {
@@ -115,8 +114,7 @@ export default function App() {
     setIsCalculatorOpen(true);
   };
 
-  const handleOpenBackupModal = (tab: 'file' | 'code' = 'file') => {
-    setBackupModalTab(tab);
+  const handleOpenBackupModal = () => {
     setIsBackupModalOpen(true);
   };
 
@@ -201,7 +199,7 @@ Gerado em: ${new Date().toLocaleString('pt-BR')}
         <Header
           onResetProgress={() => setIsResetConfirmOpen(true)}
           onExportReport={handleExportReport}
-          onOpenBackupModal={() => handleOpenBackupModal('file')}
+          onOpenBackupModal={handleOpenBackupModal}
         />
 
         {/* Sticky Primary Tab Navigation */}
@@ -300,7 +298,6 @@ Gerado em: ${new Date().toLocaleString('pt-BR')}
           isOpen={isBackupModalOpen}
           onClose={() => setIsBackupModalOpen(false)}
           onDataRestored={handleDataRestored}
-          initialTab={backupModalTab}
         />
 
         {/* Formula Calculator Modal */}
